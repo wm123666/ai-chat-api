@@ -1,0 +1,18 @@
+# docker-compose.yml
+services:
+  api:
+    build: .
+    container_name: ai-chat-api
+    ports:
+      - "8088:8000"
+    env_file:
+      - .env
+    environment:
+      - ENVIRONMENT=production
+      - LOG_LEVEL=INFO
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
