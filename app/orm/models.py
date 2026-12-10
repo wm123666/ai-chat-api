@@ -14,7 +14,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-from .database import Base, engine
+from .database import Base
 
 
 class ModelSetting(Base):
@@ -48,7 +48,3 @@ class PromptTemplate(Base):
     updated_at = Column(
         DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
     )
-
-
-# 建表必须放在模型定义之后，确保所有表已注册到 metadata
-Base.metadata.create_all(bind=engine)

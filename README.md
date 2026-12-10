@@ -52,7 +52,7 @@ ai-chat-api/
 │   │   └── usage.py                # Usage
 │   ├── orm/
 │   │   ├── database.py             # 连接串、引擎、会话工厂、get_db 依赖
-│   │   └── models.py               # SQLAlchemy 模型 + 建表
+│   │   └── models.py               # SQLAlchemy 模型定义
 │   ├── providers/
 │   │   ├── protocol.py             # Provider 协议
 │   │   └── openai_compatible.py    # OpenAI 兼容实现 + 主备重试
@@ -116,7 +116,7 @@ pip install -r requirements.txt
 
 ### 4. 初始化数据库
 
-应用导入时会执行 `Base.metadata.create_all` 自动建表；也可以先手工执行 DDL：
+表结构由人工执行 DDL 初始化，程序不再自动建表（默认假定表已存在）：
 
 ```bash
 psql -h 127.0.0.1 -U postgres -d gateway -f sql/create.sql
@@ -333,7 +333,7 @@ JSON API：
 
 以下为当前实现的既定约束，部署前需了解：
 
-1. **启动即建表**：`app/orm/models.py` 在模块导入时执行 `create_all`，数据库不可达会导致进程启动失败。若需延迟初始化，可改为主程序 `startup` 事件中显式调用。
+1. **建表由人工完成**：服务不再执行 `create_all`，启动前需按 `sql/` 下的 DDL 建好 `model_settings` 与 `prompt_templates`；表不存在时相关接口会直接报错。
 2. **模型配置需初始化**：`model_settings` 为空时对话接口返回 `MODEL_NOT_CONFIGURED`，需执行 `sql/seed_model_settings.sql` 或调用 `POST /models/create`。
 3. **单价表需维护**：`app/config/pricing.py` 按模型名登记每百万 Token 单价；未登记的模型成本记 0 并输出 `price_missing` 告警日志。
 4. **审计数据在内存**：`CALL_TRACES` 随进程重启清空，长期留存需接入日志采集或落库。
