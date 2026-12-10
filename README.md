@@ -38,6 +38,7 @@ ai-chat-api/
 │   ├── core/
 │   │   ├── errors.py               # GatewayError：稳定错误码 + HTTP 状态
 │   │   ├── logging_config.py       # structlog 配置
+│   │   ├── rate_limiter.py         # 单模型限流（TPM / TPS / 并发）
 │   │   └── retry.py                # is_retryable：判断异常是否可重试
 │   ├── models/                     # Pydantic 请求/响应契约
 │   │   ├── message.py              # Message、PromptSelection
@@ -222,6 +223,12 @@ pytest -q
 
 配置变更会主动失效对应 `model_group` 的缓存。
 
+`extra_params` 可配置单模型限流配额（三个维度都可省略，省略即不限制）：
+
+```json
+{"tpm": 200000, "tps": 10, "max_concurrency": 5}
+```
+
 ### 提示词模板管理
 
 管理页面：
@@ -273,6 +280,16 @@ JSON API：
 
 ## 设计要点
 
+### 单模型限流
+
+每个模型按 `extra_params` 中的 `tpm` / `tps` / `max_concurrency` 三维度独立限流：
+
+- `max_concurrency`：在途请求数上限
+- `tps`：1 秒滑动窗口内的请求数
+- `tpm`：60 秒滑动窗口内的 Token 消耗，按调用完成后的实际用量登记
+
+配额获取是非阻塞的：任一维度触顶就跳过该模型，由候选链上的下一个模型顶上；全部候选都被限流时返回 `429 RATE_LIMITED`，并写入同错误码的审计记录。流式请求占用并发名额直到流结束（含客户端提前断开）。
+
 ### 主备模型切换
 
 `OpenAICompatibleProvider` 按 `is_primary` 组装候选列表（主 → 备，按 `id` 去重），逐个尝试：
@@ -304,3 +321,4 @@ JSON API：
 4. **审计数据在内存**：`CALL_TRACES` 随进程重启清空，长期留存需接入日志采集或落库。
 5. **流式接口为原始文本**：`/chat/v1/llm/stream` 直接透传上游增量文本，未封装 `data: {...}` 的 SSE 帧。
 6. **列表接口不返回密钥**：`GET /models/query/{group}` 使用摘要模型，`api_key` 不会出现在响应与 Redis 缓存中。
+7. **限流为进程内计数**：限流窗口保存在各进程内存，多 worker 部署时互不可见；需要全局精确限流时，应把窗口计数迁移到 Redis。

@@ -1,22 +1,23 @@
 import json
-import os
+import logging
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from openai import AsyncOpenAI
 
 from .protocol import Provider
 from .. import config
 from ..core.errors import GatewayError
+from ..core.rate_limiter import get_limiter
 from ..core.retry import is_retryable
-from ..models.message import Message
 from ..models.request import LLMRequest
 from ..models.usage import Usage
 from ..models.schemas import ModelConfig
 from ..orm.schemas import ModelSetting
 from ..services.trace_service import record_trace
 
+logger = logging.getLogger("llm_gateway")
 
 
 class OpenAICompatibleProvider(Provider):
@@ -84,7 +85,36 @@ class OpenAICompatibleProvider(Provider):
                 ]
         return request_data
 
+    def _trace(
+        self,
+        request_id: str,
+        request: LLMRequest,
+        *,
+        attempt: int,
+        status: Literal["success", "failed"],
+        actual_model: str | None = None,
+        usage: Usage | None = None,
+        started: float | None = None,
+        error_code: str | None = None,
+        first_token_ms: int | None = None,
+    ) -> None:
+        """补齐请求级公共字段，调用处只传本次尝试的差异信息。"""
+        record_trace(
+            request_id=request_id,
+            requested_model=request.model,
+            actual_model=actual_model,
+            prompt=request.prompt,
+            usage=usage or Usage(input_tokens=0, output_tokens=0),
+            latency_ms=0 if started is None else int((time.perf_counter() - started) * 1000),
+            first_token_ms=first_token_ms,
+            attempts=attempt,
+            status=status,
+            error_code=error_code,
+        )
 
+    def _record_rate_limited(self, request_id: str, request: LLMRequest) -> None:
+        """所有候选模型都被限流时留痕，便于与真实失败区分。"""
+        self._trace(request_id, request, attempt=0, status="failed", error_code="RATE_LIMITED")
 
     async def complete(
         self,
@@ -97,59 +127,62 @@ class OpenAICompatibleProvider(Provider):
         candidates = self._get_candidates()
         request_id = uuid.uuid4().hex
         if not candidates:
-            record_trace(
-                request_id=request_id,
-                requested_model=request.model,
-                actual_model=None,
-                prompt=request.prompt,
-                usage=Usage(input_tokens=0, output_tokens=0),
-                latency_ms=0,
-                attempts=0,
-                status="failed",
-                error_code="MODEL_NOT_CONFIGURED",
+            self._trace(
+                request_id, request, attempt=0, status="failed", error_code="MODEL_NOT_CONFIGURED"
             )
             raise GatewayError("MODEL_NOT_CONFIGURED", "未配置主模型，无法完成调用")
         for attempt, model_setting in enumerate(candidates, start=1):
+            limiter = get_limiter(model_setting)
+            if not limiter.try_acquire():
+                # 单模型触发限流：不排队，直接让候选链上的下一个模型顶上
+                logger.warning(
+                    "model_rate_limited model=%s policy=%s", model_setting.model_name, limiter.policy
+                )
+                continue
             client, model_name = self._build_client(model_setting)
             started = time.perf_counter()
+            usage = Usage(input_tokens=0, output_tokens=0)
             try:
                 completion = await client.chat.completions.create(
                     **self._build_request_data(
                         request, model_name, model_config, response_schema, timeout_seconds
                     )
                 )
+                content = completion.choices[0].message.content or ""
+                raw_usage = completion.usage
+                usage = Usage(
+                    input_tokens=raw_usage.prompt_tokens if raw_usage else 0,
+                    output_tokens=raw_usage.completion_tokens if raw_usage else 0,
+                )
             except Exception as exc:
-                record_trace(
-                    request_id=request_id,
-                    requested_model=request.model,
-                    actual_model=model_name,
-                    prompt=request.prompt,
-                    usage=Usage(input_tokens=0, output_tokens=0),
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                    attempts=attempt,
+                self._trace(
+                    request_id,
+                    request,
+                    attempt=attempt,
                     status="failed",
+                    actual_model=model_name,
+                    usage=usage,
+                    started=started,
                     error_code=exc.__class__.__name__,
                 )
                 if not is_retryable(exc) or attempt >= len(candidates):
                     raise
                 continue
-            content = completion.choices[0].message.content or ""
-            raw_usage = completion.usage
-            usage = Usage(
-                input_tokens=raw_usage.prompt_tokens if raw_usage else 0,
-                output_tokens=raw_usage.completion_tokens if raw_usage else 0,
-            )
-            record_trace(
-                request_id=request_id,
-                requested_model=request.model,
-                actual_model=model_name,
-                prompt=request.prompt,
-                usage=usage,
-                latency_ms=int((time.perf_counter() - started) * 1000),
-                attempts=attempt,
+            finally:
+                # 成功或失败都归还并发名额，并按实际消耗登记 TPM
+                limiter.release(usage.input_tokens + usage.output_tokens)
+            self._trace(
+                request_id,
+                request,
+                attempt=attempt,
                 status="success",
+                actual_model=model_name,
+                usage=usage,
+                started=started,
             )
             return model_name, content, usage
+        self._record_rate_limited(request_id, request)
+        raise GatewayError("RATE_LIMITED", "所有候选模型均已触发限流，请稍后重试", 429)
 
     async def stream(
         self,
@@ -162,20 +195,18 @@ class OpenAICompatibleProvider(Provider):
         candidates = self._get_candidates()
         request_id = uuid.uuid4().hex
         if not candidates:
-            record_trace(
-                request_id=request_id,
-                requested_model=request.model,
-                actual_model=None,
-                prompt=request.prompt,
-                usage=Usage(input_tokens=0, output_tokens=0),
-                latency_ms=0,
-                attempts=0,
-                status="failed",
-                error_code="MODEL_NOT_CONFIGURED",
+            self._trace(
+                request_id, request, attempt=0, status="failed", error_code="MODEL_NOT_CONFIGURED"
             )
             raise GatewayError("MODEL_NOT_CONFIGURED", "未配置主模型，无法完成调用")
         yielded_any = False
         for attempt, model_setting in enumerate(candidates, start=1):
+            limiter = get_limiter(model_setting)
+            if not limiter.try_acquire():
+                logger.warning(
+                    "model_rate_limited model=%s policy=%s", model_setting.model_name, limiter.policy
+                )
+                continue
             client, model_name = self._build_client(model_setting)
             started = time.perf_counter()
             usage = Usage(input_tokens=0, output_tokens=0)
@@ -202,30 +233,33 @@ class OpenAICompatibleProvider(Provider):
                         yield choice.delta.content
                         yielded_any = True
             except Exception as exc:
-                record_trace(
-                    request_id=request_id,
-                    requested_model=request.model,
-                    actual_model=model_name,
-                    prompt=request.prompt,
-                    usage=usage,
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                    first_token_ms=first_token_ms,
-                    attempts=attempt,
+                self._trace(
+                    request_id,
+                    request,
+                    attempt=attempt,
                     status="failed",
+                    actual_model=model_name,
+                    usage=usage,
+                    started=started,
                     error_code=exc.__class__.__name__,
+                    first_token_ms=first_token_ms,
                 )
                 if yielded_any or not is_retryable(exc) or attempt >= len(candidates):
                     raise
                 continue
-            record_trace(
-                request_id=request_id,
-                requested_model=request.model,
-                actual_model=model_name,
-                prompt=request.prompt,
-                usage=usage,
-                latency_ms=int((time.perf_counter() - started) * 1000),
-                first_token_ms=first_token_ms,
-                attempts=attempt,
+            finally:
+                # 流结束时（含客户端提前断开）归还并发，按已收集用量登记 TPM
+                limiter.release(usage.input_tokens + usage.output_tokens)
+            self._trace(
+                request_id,
+                request,
+                attempt=attempt,
                 status="success",
+                actual_model=model_name,
+                usage=usage,
+                started=started,
+                first_token_ms=first_token_ms,
             )
             return
+        self._record_rate_limited(request_id, request)
+        raise GatewayError("RATE_LIMITED", "所有候选模型均已触发限流，请稍后重试", 429)
