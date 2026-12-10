@@ -29,7 +29,3 @@ COMMENT ON COLUMN model_settings.is_primary IS '是否主模型: 1-主模型, 0-
 COMMENT ON COLUMN model_settings.weight IS '负载均衡权重，越大越优先';
 COMMENT ON COLUMN model_settings.extra_params IS '扩展参数(JSON格式，如超时、重试次数)';
 COMMENT ON COLUMN model_settings.created_at IS '创建时间(UTC，不带时区)';
-
--- 创建索引
--- 按模型组查询主备模型（与 ORM 的 index=True 对应）
-CREATE INDEX IF NOT EXISTS ix_model_settings_model_group ON model_settings (model_group);

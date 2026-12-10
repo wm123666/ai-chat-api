@@ -70,7 +70,7 @@ ai-chat-api/
 │   │   └── trace_service.py        # 调用审计、成本计算与落库
 │   └── templates/                  # Jinja2 管理页面
 ├── sql/
-│   ├── create.sql                  # model_settings 建表（与 ORM 对齐）
+│   ├── model_settings.sql                  # model_settings 建表（与 ORM 对齐）
 │   ├── prompt_templates.sql        # 提示词模板建表
 │   ├── call_traces.sql             # 调用审计建表
 │   └── seed_model_settings.sql     # 主备模型种子数据
@@ -125,7 +125,7 @@ pip install -r requirements.txt
 表结构由人工执行 DDL 初始化，程序不再自动建表（默认假定表已存在）：
 
 ```bash
-psql -h 127.0.0.1 -U postgres -d gateway -f sql/create.sql
+psql -h 127.0.0.1 -U postgres -d gateway -f sql/model_settings.sql
 psql -h 127.0.0.1 -U postgres -d gateway -f sql/prompt_templates.sql
 psql -h 127.0.0.1 -U postgres -d gateway -f sql/call_traces.sql
 ```

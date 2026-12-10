@@ -29,6 +29,3 @@ COMMENT ON COLUMN call_traces.cost_usd IS '按模型单价核算的调用成本�
 COMMENT ON COLUMN call_traces.first_token_ms IS '首个Token耗时（仅流式有值）';
 COMMENT ON COLUMN call_traces.status IS 'success / failed';
 
-CREATE INDEX IF NOT EXISTS ix_call_traces_timestamp ON call_traces (timestamp);
-CREATE INDEX IF NOT EXISTS ix_call_traces_request_id ON call_traces (request_id);
-CREATE INDEX IF NOT EXISTS ix_call_traces_actual_model ON call_traces (actual_model);
