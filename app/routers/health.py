@@ -5,7 +5,6 @@ from fastapi import APIRouter
 
 from app.models.schemas import HealthResponse
 from app.config import get_settings
-from app.services.llm_client import get_llm_client
 
 router = APIRouter(tags=["Health"])
 
@@ -20,8 +19,7 @@ async def health():
     K8s / Docker Compose 用这个接口判断服务是否正常。
     """
     settings = get_settings()
-    llm = get_llm_client()
-    models = llm.get_available_models()
+    models = settings.available_models_from_db
 
     return HealthResponse(
         status="healthy" if models else "degraded",
@@ -41,8 +39,8 @@ async def liveness():
 @router.get("/health/ready")
 async def readiness():
     """Readiness 检查——服务是否准备好接收请求"""
-    llm = get_llm_client()
-    models = llm.get_available_models()
+    settings = get_settings()
+    models = settings.available_models_from_db
 
     if not models:
         return {"status": "not_ready", "reason": "没有可用的模型"}

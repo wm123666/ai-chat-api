@@ -3,6 +3,8 @@
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
+from app.orm.schemas import ModelSetting, SessionLocal
+
 
 class Settings(BaseSettings):
     """应用配置类——自动从 .env 文件和系统环境变量读取"""
@@ -16,21 +18,6 @@ class Settings(BaseSettings):
     # ===== 服务器 =====
     host: str = "0.0.0.0"
     port: int = 8000
-
-    # ===== DeepSeek 配置 =====
-    deepseek_api_key: str = ""
-    deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-v4-flash"
-
-    # ===== Qwen 配置 =====
-    qwen_api_key: str = ""
-    qwen_base_url: str = "https://api.qwen.com"
-    qwen_model: str = "qwenxxx"
-
-    # ===== OpenAI 配置 =====
-    openai_api_key: str = ""
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-5.6-luna"
 
     # ===== 服务限制 =====
     max_tokens_default: int = 4096
@@ -47,32 +34,33 @@ class Settings(BaseSettings):
         return self.environment == "development"
 
     @property
-    def available_models(self) -> list[dict]:
-        """返回当前已配置的可用模型列表"""
-        models = []
-        if self.deepseek_api_key:
-            models.append({
-                "id": "deepseek",
-                "name": "DeepSeek-V4-flash",
-                "provider": "DeepSeek",
-                "description": "高性价比通用模型，中文能力强",
-            })
-        if self.openai_api_key:
-            models.append({
-                "id": "openai",
-                "name": self.openai_model,
-                "provider": "OpenAI",
-                "description": "综合能力最强的模型之一",
-            })
+    def available_models_from_db(self) -> list[ModelSetting]:
+        db = SessionLocal()
+        try:
+            return db.query(ModelSetting).order_by(
+                ModelSetting.is_primary.desc(),
+                ModelSetting.weight.desc(),
+            ).all()
+        finally:
+            db.close()
 
-        if self.qwen_api_key:
-            models.append({
-                "id": "qwen",
-                "name": self.qwen_model,
-                "provider": "Qwen",
-                "description": "Qwenx'x'x",
-            })
-        return models
+    @property
+    def get_primary_model(self) -> ModelSetting:
+        db = SessionLocal()
+        try:
+            return db.query(ModelSetting).filter(ModelSetting.is_primary == 1).first()
+        finally:
+            db.close()
+
+    @property
+    def get_backup_model(self) -> ModelSetting:
+        db = SessionLocal()
+        try:
+            return db.query(ModelSetting).filter(ModelSetting.is_primary == 0).first()
+        finally:
+            db.close()
+
+
 
 
 # 全局单例——用 lru_cache 保证只初始化一次

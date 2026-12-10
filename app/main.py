@@ -4,6 +4,8 @@ import uuid
 import sys
 from pathlib import Path
 
+from app import config
+
 # 确保项目根目录在 Python 路径中
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -14,8 +16,7 @@ import structlog
 
 from app.config import get_settings
 from app.core.logging_config import setup_logging
-from app.routers import chat, models, health
-from app.services.llm_client import get_llm_client
+from app.routers import chat, health, models_manage
 
 # ─── 初始化和配置 ───
 
@@ -87,9 +88,9 @@ if settings.is_development:
 
 # ─── 挂载路由 ───
 app.include_router(chat.router)
-app.include_router(models.router)
 app.include_router(health.router)
 
+app.include_router(models_manage.router)
 
 # ─── 启动和关闭事件 ───
 
@@ -104,8 +105,8 @@ async def startup():
 
     # 初始化 LLM Client（提前发现配置错误）
     try:
-        llm = get_llm_client()
-        available = llm.get_available_models()
+
+        available = config.get_settings().available_models_from_db
         logger.info(
             "app.models_ready",
             models=[m["id"] for m in available],
@@ -146,12 +147,11 @@ async def global_exception_handler(request: Request, exc: Exception):
 @app.get("/")
 async def root():
     """根路径——返回服务信息"""
-    llm = get_llm_client()
     return {
         "name": settings.app_name,
         "version": settings.app_version,
         "environment": settings.environment,
-        "models_available": len(llm.get_available_models()),
+        # "models_available": len(llm.get_available_models()),
         "docs": "/docs" if settings.is_development else "disabled",
         "health": "/health",
     }
