@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}预览 {{ tpl.name }}（{{ tpl.version }}）{% endblock %}
+{% block content %}
+  <div class="panel">
+    <h2>预览：{{ tpl.name }} <span class="tag">{{ tpl.version }}</span></h2>
+    {% if error %}<div class="banner error">{{ error }}</div>{% endif %}
+
+    <form method="post" action="/prompts/{{ tpl.id }}/preview">
+      {% if variables %}
+        <p class="muted">填写变量值后点击「渲染预览」。</p>
+        <div class="grid">
+          {% for name in variables %}
+          <div class="field">
+            <label for="var-{{ loop.index }}">{{ name }}</label>
+            <input id="var-{{ loop.index }}" type="text" name="{{ name }}" value="{{ values.get(name, '') }}">
+          </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="muted">该模板没有变量，直接渲染即可。</p>
+      {% endif %}
+      <div class="row">
+        <button class="btn" type="submit">渲染预览</button>
+        <a class="link" href="/prompts">返回列表</a>
+      </div>
+    </form>
+
+    {% if rendered is not none %}
+      <h3>渲染结果</h3>
+      <pre class="output">{{ rendered }}</pre>
+    {% endif %}
+  </div>
+{% endblock %}

@@ -9,6 +9,7 @@ from app.models import LLMResponse
 from app.models.request import LLMRequest
 from app.models.schemas import ModelConfig
 from app.providers.openai_compatible import OpenAICompatibleProvider
+from app.services.prompt_service import build_messages
 import structlog
 
 logger = structlog.get_logger()
@@ -43,6 +44,8 @@ async def chat(request: LLMRequest):
         model_config = ModelConfig(
             supports_structured_output=True,
         )
+        # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
+        request.messages = build_messages(request)
         model_name, content, usage = gateway_provider.complete(
             request, model_config, request.timeout_seconds, request.response_schema
         )
@@ -77,6 +80,8 @@ async def chat_stream(request: LLMRequest):
     request.stream = True
 
     try:
+        # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
+        request.messages = build_messages(request)
         return StreamingResponse(
             gateway_provider.stream(request, None, request.timeout_seconds, request.response_schema),
             media_type="text/event-stream",

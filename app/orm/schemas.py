@@ -4,7 +4,17 @@ from datetime import datetime
 from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, Column, String, Boolean, Integer, DateTime, JSON
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    DateTime,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+)
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 # 数据库连接串来自 .env，需在读取环境变量前加载
@@ -25,6 +35,24 @@ class ModelSetting(Base):
     weight = Column(Integer, default=100)                         # 负载均衡权重
     extra_params = Column(JSON, default=dict)                     # 扩展参数 (如超时、重试次数)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class PromptTemplate(Base):
+    __tablename__ = "prompt_templates"
+    __table_args__ = (
+        UniqueConstraint("name", "version", name="uq_prompt_template_name_version"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name = Column(String(100), nullable=False, index=True)        # 模板名，如 "customer_support"
+    version = Column(String(50), nullable=False)                  # 版本号，如 "v1"
+    description = Column(String(255), nullable=True)              # 用途说明
+    template = Column(Text, nullable=False)                       # Jinja2 模板正文
+    is_active = Column(Boolean, nullable=False, default=True)     # 是否可被业务调用
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(
+        DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
 
 
 def build_database_url() -> str:

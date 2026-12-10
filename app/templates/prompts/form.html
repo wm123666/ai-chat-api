@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}{{ "编辑模板" if tpl and tpl.id else "新建模板" }}{% endblock %}
+{% block content %}
+  <div class="panel">
+    <h2>{{ "编辑模板" if tpl and tpl.id else "新建模板" }}</h2>
+    {% if error %}<div class="banner error">{{ error }}</div>{% endif %}
+
+    <form method="post" action="{{ ('/prompts/' ~ tpl.id) if tpl and tpl.id else '/prompts' }}">
+      <div class="grid">
+        <div class="field">
+          <label for="name">名称</label>
+          <input id="name" type="text" name="name" required maxlength="100"
+                 placeholder="如 customer_support"
+                 value="{{ tpl.name if tpl else '' }}" {% if tpl and tpl.id %}readonly{% endif %}>
+        </div>
+        <div class="field">
+          <label for="version">版本</label>
+          <input id="version" type="text" name="version" required maxlength="50"
+                 placeholder="如 v1"
+                 value="{{ tpl.version if tpl else '' }}" {% if tpl and tpl.id %}readonly{% endif %}>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="description">描述</label>
+        <input id="description" type="text" name="description" maxlength="255"
+               placeholder="模板用途说明（可选）"
+               value="{{ (tpl.description or '') if tpl else '' }}">
+      </div>
+
+      <div class="field">
+        <label for="template">模板正文（Jinja2 语法，变量写作 {{ '{{ 变量名 }}' }}）</label>
+        <textarea id="template" name="template" rows="14" required spellcheck="false"
+                  placeholder="{{ '{{ company }}' }} 的客服助手，请用 {{ '{{ tone }}' }} 的语气回答。"></textarea>
+      </div>
+
+      <div class="field">
+        <label class="inline">
+          <input type="checkbox" name="is_active" value="true"
+                 {% if not tpl or tpl.is_active %}checked{% endif %}>
+          启用（启用后才能被 chat 请求按名称 + 版本调用）
+        </label>
+      </div>
+
+      <div class="row">
+        <button class="btn" type="submit">保存</button>
+        <a class="link" href="/prompts">取消</a>
+      </div>
+    </form>
+  </div>
+
+  <script>
+    // 编辑时用后端渲染的正文回填 textarea，避免模板中的特殊字符被 HTML 转义影响
+    const textarea = document.getElementById("template");
+    textarea.value = {{ (tpl.template if tpl else '') | tojson }};
+  </script>
+{% endblock %}

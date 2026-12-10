@@ -15,8 +15,9 @@ from fastapi.responses import JSONResponse
 import structlog
 
 from app.config import get_settings
+from app.core.errors import GatewayError
 from app.core.logging_config import setup_logging
-from app.routers import chat, health, models_manage
+from app.routers import chat, health, models_manage, prompts_manage
 
 # ─── 初始化和配置 ───
 
@@ -92,6 +93,9 @@ app.include_router(health.router)
 
 app.include_router(models_manage.router)
 
+app.include_router(prompts_manage.pages)
+app.include_router(prompts_manage.api)
+
 # ─── 启动和关闭事件 ───
 
 @app.on_event("startup")
@@ -123,6 +127,15 @@ async def shutdown():
 
 
 # ─── 全局异常处理 ───
+
+@app.exception_handler(GatewayError)
+async def gateway_error_handler(request: Request, exc: GatewayError):
+    """把内部标准错误映射为稳定的错误码与状态码。"""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": exc.code, "message": exc.message},
+    )
+
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):

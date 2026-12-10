@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}提示词模板列表{% endblock %}
+{% block content %}
+  {% if error %}<div class="banner error">{{ error }}</div>{% endif %}
+  {% if message %}<div class="banner ok">{{ message }}</div>{% endif %}
+
+  {% if items %}
+  <table>
+    <thead>
+      <tr>
+        <th>名称</th>
+        <th>版本</th>
+        <th>描述</th>
+        <th>变量</th>
+        <th>状态</th>
+        <th>更新时间</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in items %}
+      <tr>
+        <td><strong>{{ item.tpl.name }}</strong></td>
+        <td><span class="tag">{{ item.tpl.version }}</span></td>
+        <td class="muted">{{ item.tpl.description or "—" }}</td>
+        <td>
+          {% for name in item.variables %}<span class="tag">{{ name }}</span>{% else %}<span class="muted">无</span>{% endfor %}
+        </td>
+        <td>
+          {% if item.tpl.is_active %}<span class="dot on"></span>启用{% else %}<span class="dot off"></span>停用{% endif %}
+        </td>
+        <td class="muted">{{ item.tpl.updated_at.strftime("%Y-%m-%d %H:%M") }}</td>
+        <td class="actions">
+          <a class="link" href="/prompts/{{ item.tpl.id }}/edit">编辑</a>
+          <a class="link" href="/prompts/{{ item.tpl.id }}/preview">预览</a>
+          <form method="post" action="/prompts/{{ item.tpl.id }}/delete"
+                onsubmit="return confirm('确认删除模板 {{ item.tpl.name }}（{{ item.tpl.version }}）？');">
+            <button class="danger" type="submit">删除</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="panel empty">还没有模板，点击右上角「新建模板」开始。</div>
+  {% endif %}
+{% endblock %}
