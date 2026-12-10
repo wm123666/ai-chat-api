@@ -16,6 +16,7 @@ pluggy==1.7.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 pydantic_core==2.50.5
+psycopg[binary]==3.3.10
 Pygments==2.21.0
 pytest==9.2.0
 python-dotenv==1.2.4

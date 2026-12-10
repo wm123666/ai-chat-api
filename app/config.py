@@ -27,6 +27,8 @@ class Settings(BaseSettings):
         "env_file": ".env",
         "env_file_encoding": "utf-8",
         "case_sensitive": False,
+        # .env 中还包含数据库等其他子系统的配置，此处忽略未声明字段
+        "extra": "ignore",
     }
 
     @property
