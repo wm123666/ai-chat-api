@@ -28,7 +28,7 @@ TPM 统计的是"已完成调用"的实际 Token 用量（见 `release`），
 import time
 from collections import deque
 
-from ..orm.schemas import ModelSetting
+from ..orm.models import ModelSetting
 
 # TPM 窗口长度：与"每分钟 Token"的定义保持一致
 _TOKEN_WINDOW_SECONDS = 60.0

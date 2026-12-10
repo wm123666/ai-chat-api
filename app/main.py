@@ -17,7 +17,7 @@ import structlog
 from app.config import get_settings
 from app.core.errors import GatewayError
 from app.core.logging_config import setup_logging
-from app.routers import chat, health, models_manage, prompts_manage
+from app.routers import chat, health, model_settings, prompts_api, prompts_pages
 
 # ─── 初始化和配置 ───
 
@@ -91,10 +91,10 @@ if settings.is_development:
 app.include_router(chat.router)
 app.include_router(health.router)
 
-app.include_router(models_manage.router)
+app.include_router(model_settings.router)
 
-app.include_router(prompts_manage.pages)
-app.include_router(prompts_manage.api)
+app.include_router(prompts_pages.pages)
+app.include_router(prompts_api.api)
 
 # ─── 启动和关闭事件 ───
 

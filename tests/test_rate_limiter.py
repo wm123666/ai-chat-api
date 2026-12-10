@@ -53,7 +53,7 @@ def test_primary_rate_limited_falls_back_to_backup(client):
     """主模型并发占满时应跳过主模型，直接使用备用模型。"""
     from app.core.rate_limiter import get_limiter
     from app.models.request import LLMRequest
-    from app.models.schemas import ModelConfig
+    from app.models.model_config import ModelConfig
     from app.providers.openai_compatible import OpenAICompatibleProvider
 
     primary = SimpleNamespace(
@@ -108,7 +108,7 @@ def test_all_candidates_rate_limited_returns_429(client):
     from app.core.errors import GatewayError
     from app.core.rate_limiter import get_limiter
     from app.models.request import LLMRequest
-    from app.models.schemas import ModelConfig
+    from app.models.model_config import ModelConfig
     from app.providers.openai_compatible import OpenAICompatibleProvider
 
     candidates = [

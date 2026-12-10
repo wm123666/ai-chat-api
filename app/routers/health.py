@@ -3,7 +3,7 @@
 import time
 from fastapi import APIRouter
 
-from app.models.schemas import HealthResponse
+from app.models.health import HealthResponse
 from app.config import get_settings
 
 router = APIRouter(tags=["Health"])

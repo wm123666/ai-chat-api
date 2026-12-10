@@ -63,3 +63,54 @@ def test_chat_unknown_prompt_template(client, monkeypatch):
     )
     assert response.status_code == 400
     assert response.json()["error"] == "unknown_prompt_template"
+
+
+def test_responses_endpoint_returns_content_and_usage(client, monkeypatch):
+    import app.routers.chat as chat_router
+    from app.models.usage import Usage
+
+    class FakeProvider:
+        async def complete_responses(self, request, model_config, timeout_seconds, response_schema):
+            return "gpt-4o-mini", "响应内容", Usage(input_tokens=2, output_tokens=1)
+
+    monkeypatch.setattr(chat_router, "gateway_provider", FakeProvider())
+    response = client.post(
+        "/chat/v1/responses",
+        json={"model": "deepseek", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["model"] == "gpt-4o-mini"
+    assert body["content"] == "响应内容"
+    assert body["usage"] == {"input_tokens": 2, "output_tokens": 1}
+    assert body["latency_ms"] >= 0
+
+
+def test_responses_stream_endpoint_passes_through_chunks(client, monkeypatch):
+    import app.routers.chat as chat_router
+
+    class FakeProvider:
+        async def stream_responses(self, request, model_config, timeout_seconds, response_schema):
+            yield "he"
+            yield "llo"
+
+    monkeypatch.setattr(chat_router, "gateway_provider", FakeProvider())
+    response = client.post(
+        "/chat/v1/responses/stream",
+        json={"model": "deepseek", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.text == "hello"
+
+
+def test_responses_endpoint_rejects_stream_flag(client):
+    response = client.post(
+        "/chat/v1/responses",
+        json={
+            "model": "deepseek",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert response.status_code == 400

@@ -1,9 +1,9 @@
-# app/config.py
 """应用配置——所有环境相关的变量都在这里"""
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
-from app.orm.schemas import ModelSetting, SessionLocal
+from app.orm.database import SessionLocal
+from app.orm.models import ModelSetting
 
 
 class Settings(BaseSettings):

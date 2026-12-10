@@ -5,25 +5,18 @@ from sqlalchemy.orm import Session
 from starlette import status
 
 from app.cache.redis_cache import invalidate_cache, get_models_from_cache, set_models_to_cache
-from app.models.model import (
+from app.models.model_setting import (
     ModelSettingCreate,
     ModelSettingOut,
     ModelSettingSummary,
     ModelSettingUpdate,
 )
-from app.orm.schemas import SessionLocal, ModelSetting
-
-# --- DB Dependency ---
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.orm.database import get_db
+from app.orm.models import ModelSetting
 
 
 # --- API Endpoints ---
-router = APIRouter(prefix="/models", tags=["models_manage"])
+router = APIRouter(prefix="/models", tags=["模型配置"])
 
 
 @router.post("/create", response_model=ModelSettingOut)

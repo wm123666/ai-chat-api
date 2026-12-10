@@ -44,19 +44,24 @@ ai-chat-api/
 │   │   ├── message.py              # Message、PromptSelection
 │   │   ├── request.py              # LLMRequest（字段白名单校验）
 │   │   ├── response.py             # LLMResponse
-│   │   ├── model.py                # 模型配置出入参
+│   │   ├── model_config.py         # ModelConfig：模型能力声明
+│   │   ├── model_setting.py        # 模型配置出入参
 │   │   ├── prompt.py               # 提示词模板出入参
+│   │   ├── health.py               # HealthResponse
 │   │   ├── trace.py                # CallTrace
 │   │   └── usage.py                # Usage
-│   ├── orm/schemas.py              # SQLAlchemy 模型 + 引擎/会话初始化
+│   ├── orm/
+│   │   ├── database.py             # 连接串、引擎、会话工厂、get_db 依赖
+│   │   └── models.py               # SQLAlchemy 模型 + 建表
 │   ├── providers/
 │   │   ├── protocol.py             # Provider 协议
 │   │   └── openai_compatible.py    # OpenAI 兼容实现 + 主备重试
 │   ├── routers/
 │   │   ├── chat.py                 # 对话与流式对话
 │   │   ├── health.py               # 健康检查
-│   │   ├── models_manage.py        # 模型配置 CRUD / 主备切换
-│   │   └── prompts_manage.py       # 提示词模板页面 + JSON API
+│   │   ├── model_settings.py       # 模型配置 CRUD / 主备切换
+│   │   ├── prompts_pages.py        # 提示词模板后台页面（SSR）
+│   │   └── prompts_api.py          # 提示词模板 JSON API
 │   ├── services/
 │   │   ├── prompt_service.py       # 模板读取、Jinja2 渲染、上下文注入
 │   │   └── trace_service.py        # 调用审计与成本计算
@@ -186,6 +191,15 @@ pytest -q
 
 注意：当前实现直接输出上游文本分片，未封装 `data: {...}` 的 SSE 帧，客户端按原始文本流读取即可。
 
+### Responses API 对话
+
+同一套请求体，底层改走 OpenAI Responses API：
+
+- `POST /chat/v1/responses`：非流式，响应结构与 `/chat/v1/llm` 一致
+- `POST /chat/v1/responses/stream`：流式，逐块透传 `response.output_text.delta` 的增量文本
+
+两条路由与 Chat Completions 版本共享主备切换、三维限流、审计与模板注入逻辑。
+
 ### 结构化输出
 
 在请求中传 `response_schema`，网关按模型能力选择约束方式：
@@ -299,6 +313,10 @@ JSON API：
 - SDK 客户端固定 `max_retries=0`，防止 SDK 内部重试与网关 fallback 叠加
 - 流式场景只在**首个 token 吐出之前**允许重试，已输出内容后断流不再重试，避免向客户端重复推送
 
+### Responses API 支持
+
+除 Chat Completions 外，`OpenAICompatibleProvider` 另提供 `complete_responses` / `stream_responses`，走 OpenAI Responses API：请求使用 `input` 字段，结构化输出通过 `text.format` 约束，流式增量来自 `response.output_text.delta` 事件，用量取事件中的 `input_tokens` / `output_tokens`。两者同样具备主备切换、三维限流与调用审计。
+
 ### 调用审计
 
 `record_trace` 记录 `request_id`、请求模型、实际模型、模板名与版本、Token 用量、成本（`calculate_cost` 按实际模型单价计算）、总延迟、首 token 耗时（仅流式，未产出 token 时为 `null`）、尝试次数、状态与错误码，同时以 `llm_call_trace=` 前缀写结构化日志。审计数据当前保存在进程内存的 `CALL_TRACES`，重启即清空。
@@ -315,7 +333,7 @@ JSON API：
 
 以下为当前实现的既定约束，部署前需了解：
 
-1. **启动即建表**：`app/orm/schemas.py` 在模块导入时执行 `create_all`，数据库不可达会导致进程启动失败。若需延迟初始化，可改为主程序 `startup` 事件中显式调用。
+1. **启动即建表**：`app/orm/models.py` 在模块导入时执行 `create_all`，数据库不可达会导致进程启动失败。若需延迟初始化，可改为主程序 `startup` 事件中显式调用。
 2. **模型配置需初始化**：`model_settings` 为空时对话接口返回 `MODEL_NOT_CONFIGURED`，需执行 `sql/seed_model_settings.sql` 或调用 `POST /models/create`。
 3. **单价表需维护**：`app/config/pricing.py` 按模型名登记每百万 Token 单价；未登记的模型成本记 0 并输出 `price_missing` 告警日志。
 4. **审计数据在内存**：`CALL_TRACES` 随进程重启清空，长期留存需接入日志采集或落库。

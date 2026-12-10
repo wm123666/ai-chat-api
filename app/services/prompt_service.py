@@ -2,11 +2,13 @@
 
 from jinja2 import StrictUndefined, TemplateSyntaxError, UndefinedError, meta
 from jinja2.sandbox import SandboxedEnvironment
+from sqlalchemy.orm import Session
 
 from ..core.errors import GatewayError
 from ..models.message import Message, PromptSelection
 from ..models.request import LLMRequest
-from ..orm.schemas import PromptTemplate, SessionLocal
+from ..orm.database import SessionLocal
+from ..orm.models import PromptTemplate
 
 # 沙箱环境限制模板内可访问的对象，StrictUndefined 保证缺变量时立即报错而非渲染为空
 _ENV = SandboxedEnvironment(undefined=StrictUndefined, autoescape=False)
@@ -41,6 +43,14 @@ def render_template_text(template: str, variables: dict[str, str]) -> str:
             f"模板语法错误：{exc.message}（第 {exc.lineno} 行）",
             400,
         ) from exc
+
+
+def get_prompt_or_404(db: Session, template_id: str) -> PromptTemplate:
+    """按主键读取模板；不存在时抛 404 的 GatewayError，供页面与 API 共用。"""
+    row = db.query(PromptTemplate).filter(PromptTemplate.id == template_id).first()
+    if row is None:
+        raise GatewayError("PROMPT_NOT_FOUND", "Prompt 模板不存在", 404)
+    return row
 
 
 def get_template_text(name: str, version: str) -> str | None:
