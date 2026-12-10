@@ -179,6 +179,7 @@ class OpenAICompatibleProvider(Provider):
             client, model_name = self._build_client(model_setting)
             started = time.perf_counter()
             usage = Usage(input_tokens=0, output_tokens=0)
+            first_token_ms: int | None = None
             try:
                 response = await client.chat.completions.create(
                     model=model_name,
@@ -195,6 +196,9 @@ class OpenAICompatibleProvider(Provider):
                         )
                     choice = chunk.choices[0] if chunk.choices else None
                     if choice and choice.delta.content:
+                        # 只记录首个 token 的耗时，用于衡量首字延迟
+                        if first_token_ms is None:
+                            first_token_ms = int((time.perf_counter() - started) * 1000)
                         yield choice.delta.content
                         yielded_any = True
             except Exception as exc:
@@ -205,6 +209,7 @@ class OpenAICompatibleProvider(Provider):
                     prompt=request.prompt,
                     usage=usage,
                     latency_ms=int((time.perf_counter() - started) * 1000),
+                    first_token_ms=first_token_ms,
                     attempts=attempt,
                     status="failed",
                     error_code=exc.__class__.__name__,
@@ -219,6 +224,7 @@ class OpenAICompatibleProvider(Provider):
                 prompt=request.prompt,
                 usage=usage,
                 latency_ms=int((time.perf_counter() - started) * 1000),
+                first_token_ms=first_token_ms,
                 attempts=attempt,
                 status="success",
             )

@@ -33,6 +33,7 @@ def record_trace(
     attempts: int,
     status: Literal["success", "failed"],
     error_code: str | None = None,
+    first_token_ms: int | None = None,
 ) -> None:
     """留存调用元数据，支持成本、延迟、模型和模板版本治理。"""
     trace = CallTrace(
@@ -46,6 +47,7 @@ def record_trace(
         output_tokens=usage.output_tokens,
         cost_usd=calculate_cost(actual_model, usage) if actual_model else 0,
         latency_ms=latency_ms,
+        first_token_ms=first_token_ms,
         attempts=attempts,
         status=status,
         error_code=error_code,

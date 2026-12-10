@@ -284,7 +284,7 @@ JSON API：
 
 ### 调用审计
 
-`record_trace` 记录 `request_id`、请求模型、实际模型、模板名与版本、Token 用量、成本（`calculate_cost` 按实际模型单价计算）、延迟、尝试次数、状态与错误码，同时以 `llm_call_trace=` 前缀写结构化日志。审计数据当前保存在进程内存的 `CALL_TRACES`，重启即清空。
+`record_trace` 记录 `request_id`、请求模型、实际模型、模板名与版本、Token 用量、成本（`calculate_cost` 按实际模型单价计算）、总延迟、首 token 耗时（仅流式，未产出 token 时为 `null`）、尝试次数、状态与错误码，同时以 `llm_call_trace=` 前缀写结构化日志。审计数据当前保存在进程内存的 `CALL_TRACES`，重启即清空。
 
 ### 错误契约
 
