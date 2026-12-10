@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     DateTime,
+    Float,
     Integer,
     String,
     Text,
@@ -48,3 +49,25 @@ class PromptTemplate(Base):
     updated_at = Column(
         DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
     )
+
+
+class CallTraceRecord(Base):
+    """调用审计落库表，字段与 `app/models/trace.py::CallTrace` 一一对应。"""
+
+    __tablename__ = "call_traces"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    request_id = Column(String(64), nullable=False, index=True)
+    timestamp = Column(DateTime(timezone=True), nullable=False, index=True)
+    requested_model = Column(String(100), nullable=False)
+    actual_model = Column(String(100), nullable=True, index=True)
+    prompt_name = Column(String(100), nullable=True)
+    prompt_version = Column(String(50), nullable=True)
+    input_tokens = Column(Integer, nullable=False, default=0)
+    output_tokens = Column(Integer, nullable=False, default=0)
+    cost_usd = Column(Float, nullable=False, default=0)
+    latency_ms = Column(Integer, nullable=False, default=0)
+    first_token_ms = Column(Integer, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    status = Column(String(20), nullable=False)
+    error_code = Column(String(100), nullable=True)

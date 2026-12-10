@@ -85,6 +85,7 @@ def test_primary_rate_limited_falls_back_to_backup(client):
 
     provider = OpenAICompatibleProvider()
     provider._get_candidates = lambda: [primary, backup]
+    provider._resolve_candidates = lambda requested_model: [primary, backup]
     provider._build_client = lambda setting: (
         SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
         setting.model_name,
@@ -124,6 +125,7 @@ def test_all_candidates_rate_limited_returns_429(client):
 
     provider = OpenAICompatibleProvider()
     provider._get_candidates = lambda: candidates
+    provider._resolve_candidates = lambda requested_model: candidates
     request = LLMRequest(model="deepseek", messages=[{"role": "user", "content": "hi"}])
     try:
         with pytest.raises(GatewayError) as exc_info:

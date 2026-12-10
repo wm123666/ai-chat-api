@@ -17,7 +17,7 @@ import structlog
 from app.config import get_settings
 from app.core.errors import GatewayError
 from app.core.logging_config import setup_logging
-from app.routers import chat, health, model_settings, prompts_api, prompts_pages
+from app.routers import chat, health, model_settings, prompts_api, prompts_pages, stats
 
 # ─── 初始化和配置 ───
 
@@ -95,6 +95,7 @@ app.include_router(model_settings.router)
 
 app.include_router(prompts_pages.pages)
 app.include_router(prompts_api.api)
+app.include_router(stats.router)
 
 # ─── 启动和关闭事件 ───
 
@@ -113,7 +114,7 @@ async def startup():
         available = config.get_settings().available_models_from_db
         logger.info(
             "app.models_ready",
-            models=[m["id"] for m in available],
+            models=[m.id for m in available],
         )
     except Exception as e:
         logger.error("app.startup_failed", error=str(e))

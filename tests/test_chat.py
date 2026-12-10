@@ -25,7 +25,15 @@ def test_chat_returns_usage_and_latency(client, monkeypatch):
     assert body["attempts"] >= 1
 
 
-def test_chat_rejects_stream_flag(client):
+def test_chat_stream_flag_returns_sse_frames(client, monkeypatch):
+    import app.routers.chat as chat_router
+
+    class _StreamProvider:
+        async def stream(self, request, model_config, timeout_seconds, response_schema):
+            yield "he"
+            yield "llo"
+
+    monkeypatch.setattr(chat_router, "gateway_provider", _StreamProvider())
     response = client.post(
         "/chat/v1/llm",
         json={
@@ -34,7 +42,13 @@ def test_chat_rejects_stream_flag(client):
             "messages": [{"role": "user", "content": "hi"}],
         },
     )
-    assert response.status_code == 400
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.text == (
+        'data: {"token": "he"}\n\n'
+        'data: {"token": "llo"}\n\n'
+        "data: [DONE]\n\n"
+    )
 
 
 def test_chat_rejects_unknown_field(client):
@@ -101,7 +115,11 @@ def test_responses_stream_endpoint_passes_through_chunks(client, monkeypatch):
     )
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
-    assert response.text == "hello"
+    assert response.text == (
+        'data: {"token": "he"}\n\n'
+        'data: {"token": "llo"}\n\n'
+        "data: [DONE]\n\n"
+    )
 
 
 def test_responses_endpoint_rejects_stream_flag(client):

@@ -6,14 +6,15 @@
 
 | 能力 | 说明 |
 |------|------|
-| 统一对话入口 | `POST /chat/v1/llm` 一次返回完整结果，`POST /chat/v1/llm/stream` 逐块流式返回 |
-| 供应商适配 | `OpenAICompatibleProvider` 隔离协议与认证细节，API Key 只保留在网关内 |
-| 主备模型切换 | 主模型触发可重试错误时自动切换备用模型，重试决策复用 `app/core/retry.py` 的 `is_retryable` |
+| 统一对话入口 | `POST /chat/v1/llm` 一次返回完整结果，`stream=true` 时自动切换为 SSE 流式 |
+| 供应商适配 | 适配器注册表按 `provider` 取实现，当前统一由 `OpenAICompatibleProvider` 承接 |
+| 动态路由 | 按请求 `model` 匹配 `model_group` 或 `model_name`，无匹配时回退全局主备模型 |
+| 主备模型切换 | 单模型 3 次指数退避重试（0.5s / 1s / 2s）后切换备用模型，可重试判定见 `app/core/retry.py` |
 | 提示词模板 | 模板存于 PostgreSQL，Jinja2 渲染；提供可视化管理页面与 JSON API，按 `name + version` 调用 |
 | 模型配置管理 | 模型组内主备切换、权重排序，读取链路带 Redis 缓存 |
 | 结构化输出 | 支持 `json_schema` 与 `json_object` 两种约束模式 |
-| 调用审计 | 记录模型、Token、成本、延迟、尝试次数与状态，输出结构化日志 |
-| 可观测性 | 请求级 `X-Request-Id`、耗时日志、`/health` 系列探针 |
+| 调用审计 | 记录模型、模板版本、Token、成本、延迟、尝试次数与状态，best-effort 落库 `call_traces` |
+| 可观测性 | 请求级 `X-Request-Id`、耗时日志、`/health` 系列探针、`GET /stats/traces` 聚合 |
 
 ## 技术栈
 
@@ -39,7 +40,7 @@ ai-chat-api/
 │   │   ├── errors.py               # GatewayError：稳定错误码 + HTTP 状态
 │   │   ├── logging_config.py       # structlog 配置
 │   │   ├── rate_limiter.py         # 单模型限流（TPM / TPS / 并发）
-│   │   └── retry.py                # is_retryable：判断异常是否可重试
+│   │   └── retry.py                # is_retryable + 指数退避（3 次 / 0.5s·1s·2s）
 │   ├── models/                     # Pydantic 请求/响应契约
 │   │   ├── message.py              # Message、PromptSelection
 │   │   ├── request.py              # LLMRequest（字段白名单校验）
@@ -54,22 +55,27 @@ ai-chat-api/
 │   │   ├── database.py             # 连接串、引擎、会话工厂、get_db 依赖
 │   │   └── models.py               # SQLAlchemy 模型定义
 │   ├── providers/
+│   │   ├── __init__.py             # 适配器注册表：按 provider 名称取实现
 │   │   ├── protocol.py             # Provider 协议
-│   │   └── openai_compatible.py    # OpenAI 兼容实现 + 主备重试
+│   │   └── openai_compatible.py    # OpenAI 兼容实现 + 动态路由 + 重试 + 限流
 │   ├── routers/
-│   │   ├── chat.py                 # 对话与流式对话
+│   │   ├── chat.py                 # 对话与 SSE 流式对话
 │   │   ├── health.py               # 健康检查
 │   │   ├── model_settings.py       # 模型配置 CRUD / 主备切换
 │   │   ├── prompts_pages.py        # 提示词模板后台页面（SSR）
-│   │   └── prompts_api.py          # 提示词模板 JSON API
+│   │   ├── prompts_api.py          # 提示词模板 JSON API
+│   │   └── stats.py                # GET /stats/traces 调用审计聚合
 │   ├── services/
 │   │   ├── prompt_service.py       # 模板读取、Jinja2 渲染、上下文注入
-│   │   └── trace_service.py        # 调用审计与成本计算
+│   │   └── trace_service.py        # 调用审计、成本计算与落库
 │   └── templates/                  # Jinja2 管理页面
 ├── sql/
 │   ├── create.sql                  # model_settings 建表（与 ORM 对齐）
 │   ├── prompt_templates.sql        # 提示词模板建表
+│   ├── call_traces.sql             # 调用审计建表
 │   └── seed_model_settings.sql     # 主备模型种子数据
+├── scripts/
+│   └── verify_all.sh               # 六大功能冒烟验证脚本
 ├── tests/                          # pytest 集成测试（依赖 PostgreSQL）
 ├── Dockerfile
 ├── docker-compose.yml
@@ -121,6 +127,7 @@ pip install -r requirements.txt
 ```bash
 psql -h 127.0.0.1 -U postgres -d gateway -f sql/create.sql
 psql -h 127.0.0.1 -U postgres -d gateway -f sql/prompt_templates.sql
+psql -h 127.0.0.1 -U postgres -d gateway -f sql/call_traces.sql
 ```
 
 随后写入主备模型配置（必须修改脚本里的 `api_key` / `base_url` 为真实值）：
@@ -153,7 +160,17 @@ docker compose up -d --build
 pytest -q
 ```
 
-测试为集成测试，直接访问本机 PostgreSQL（连接参数来自 `.env`）；数据库未启动时整个用例集自动跳过而不是报错。覆盖健康检查、对话契约（供应商调用被替换为假实现，不触网）、提示词模板生命周期与模型配置 CRUD。
+测试为集成测试，直接访问本机 PostgreSQL（连接参数来自 `.env`）；数据库未启动时整个用例集自动跳过而不是报错。覆盖健康检查、对话契约（供应商调用被替换为假实现，不触网）、动态路由与重试、提示词模板生命周期与模型配置 CRUD。
+
+### 冒烟验证脚本
+
+服务启动后执行，覆盖健康检查、普通对话、SSE 流式、结构化输出、提示词模板与审计聚合六项功能：
+
+```bash
+./scripts/verify_all.sh
+```
+
+可通过 `BASE_URL`、`MODEL`、`PROMPT_NAME`、`PROMPT_VERSION` 环境变量指定目标服务与模型；对话类检查需要真实的供应商 API Key 配置。
 
 ## API 说明
 
@@ -176,27 +193,45 @@ pytest -q
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `model` | string | 调用方指定的模型标识 |
+| `model` | string | 目标模型：匹配 `model_group`（如 `prod-chat`）或 `model_name`（如 `deepseek-chat`） |
 | `messages` | array | 1~100 条，`role` 取 `system` / `user` / `assistant` |
-| `stream` | bool | 为 `true` 时必须走 `/chat/v1/llm/stream` |
+| `stream` | bool | 为 `true` 时同接口直接返回 SSE 流 |
 | `response_schema` | object | JSON Schema，用于结构化输出 |
 | `timeout_seconds` | float | 默认 30，范围 (0, 120] |
 | `prompt` | object | 提示词模板选择，见下文 |
+
+`model` 的解析规则：
+
+1. 先按 `model_group` 精确匹配，取该组内全部模型（主模型优先、权重降序）；
+2. 再按 `model_name` 精确匹配；
+3. 都没有匹配时回退到全局主备模型（`is_primary` 主 → 备）。
 
 响应体中 `model` 为实际服务的模型（发生切换时即为备用模型）。
 
 ### 流式对话
 
-`POST /chat/v1/llm/stream`，`Content-Type: text/event-stream`，服务端逐块透传上游增量文本。
+`POST /chat/v1/llm/stream`，或在 `POST /chat/v1/llm` 中传 `"stream": true`，均返回 `text/event-stream`。
 
-注意：当前实现直接输出上游文本分片，未封装 `data: {...}` 的 SSE 帧，客户端按原始文本流读取即可。
+严格按 SSE 帧输出：
+
+```text
+data: {"token": "你"}
+
+data: {"token": "好"}
+
+data: [DONE]
+```
+
+- 每个 `data:` 行后跟空行，JSON 为 UTF-8 原文（`ensure_ascii=False`）；
+- 正常结束以 `data: [DONE]` 收尾；
+- 流内如果发生 `GatewayError`，会输出 `data: {"error": "...", "message": "..."}` 作为最后一帧，HTTP 状态码已固定为 200，客户端需按帧判断。
 
 ### Responses API 对话
 
 同一套请求体，底层改走 OpenAI Responses API：
 
 - `POST /chat/v1/responses`：非流式，响应结构与 `/chat/v1/llm` 一致
-- `POST /chat/v1/responses/stream`：流式，逐块透传 `response.output_text.delta` 的增量文本
+- `POST /chat/v1/responses/stream`：流式，SSE 帧格式与 `/chat/v1/llm/stream` 相同
 
 两条路由与 Chat Completions 版本共享主备切换、三维限流、审计与模板注入逻辑。
 
@@ -273,6 +308,24 @@ JSON API：
 | `GET /health/live` | 存活探针 |
 | `GET /health/ready` | 就绪探针，无可用模型时返回 `not_ready` |
 
+### 调用审计统计
+
+`GET /stats/traces?hours=24`
+
+按时间窗口读取落库的 `call_traces`，返回总量以及按模型、按提示词模板两个维度的聚合：
+
+```json
+{
+  "window_hours": 24,
+  "total": {"calls": 12, "input_tokens": 3200, "output_tokens": 1800, "cost_usd": 0.0032,
+            "avg_latency_ms": 820.5, "avg_first_token_ms": 240.0, "error_codes": {"RATE_LIMITED": 1}},
+  "by_model": {"deepseek-chat": {"...": "同上结构"}},
+  "by_prompt": {"customer_support@v1": {"...": "同上结构"}}
+}
+```
+
+模板维度以 `name@version` 为键，未使用模板的调用归入 `no_prompt`；`avg_first_token_ms` 仅统计有首 token 记录的流式调用。
+
 ## 提示词模板
 
 模板正文使用 Jinja2 语法，变量写作 `{{ 变量名 }}`：
@@ -304,22 +357,24 @@ JSON API：
 
 配额获取是非阻塞的：任一维度触顶就跳过该模型，由候选链上的下一个模型顶上；全部候选都被限流时返回 `429 RATE_LIMITED`，并写入同错误码的审计记录。流式请求占用并发名额直到流结束（含客户端提前断开）。
 
-### 主备模型切换
+### 动态路由与重试
 
-`OpenAICompatibleProvider` 按 `is_primary` 组装候选列表（主 → 备，按 `id` 去重），逐个尝试：
+`OpenAICompatibleProvider` 先按请求 `model` 解析候选链路（`model_group` 优先，其次 `model_name`，无匹配回退全局主备），再逐个模型尝试：
 
-- 仅当 `is_retryable(exc)` 为真（连接失败、超时、限流、`TimeoutError`、`ConnectionError`）且还有候选时才切换
+- 单模型最多 3 次，可重试错误按 0.5s / 1s / 2s 指数退避；耗尽后才切换下一个候选模型
+- 仅当 `is_retryable(exc)` 为真（连接失败、超时、限流、`TimeoutError`、`ConnectionError`）才重试
 - 认证类等不可重试错误直接抛出，避免掩盖配置问题
-- SDK 客户端固定 `max_retries=0`，防止 SDK 内部重试与网关 fallback 叠加
+- SDK 客户端固定 `max_retries=0`，防止 SDK 内部重试与网关重试叠加
 - 流式场景只在**首个 token 吐出之前**允许重试，已输出内容后断流不再重试，避免向客户端重复推送
+- 全部候选都只被限流跳过（未发生真实调用）时返回 `429 RATE_LIMITED`；若发生过真实失败，则抛出最后一次的真实异常
 
 ### Responses API 支持
 
-除 Chat Completions 外，`OpenAICompatibleProvider` 另提供 `complete_responses` / `stream_responses`，走 OpenAI Responses API：请求使用 `input` 字段，结构化输出通过 `text.format` 约束，流式增量来自 `response.output_text.delta` 事件，用量取事件中的 `input_tokens` / `output_tokens`。两者同样具备主备切换、三维限流与调用审计。
+除 Chat Completions 外，`OpenAICompatibleProvider` 另提供 `complete_responses` / `stream_responses`，走 OpenAI Responses API：请求使用 `input` 字段，结构化输出通过 `text.format` 约束，流式增量来自 `response.output_text.delta` 事件，用量取事件中的 `input_tokens` / `output_tokens`。两者同样具备动态路由、指数退避重试、三维限流与调用审计。
 
 ### 调用审计
 
-`record_trace` 记录 `request_id`、请求模型、实际模型、模板名与版本、Token 用量、成本（`calculate_cost` 按实际模型单价计算）、总延迟、首 token 耗时（仅流式，未产出 token 时为 `null`）、尝试次数、状态与错误码，同时以 `llm_call_trace=` 前缀写结构化日志。审计数据当前保存在进程内存的 `CALL_TRACES`，重启即清空。
+`record_trace` 记录 `request_id`、请求模型、实际模型、模板名与版本、Token 用量、成本（`calculate_cost` 按实际模型单价计算）、总延迟、首 token 耗时（仅流式，未产出 token 时为 `null`）、尝试次数、状态与错误码，以 `llm_call_trace=` 前缀写结构化日志，并 best-effort 写入 `call_traces` 表。落库失败只告警，不影响主调用链；进程内仍保留 `CALL_TRACES` 供测试与调试。
 
 ### 错误契约
 
@@ -333,10 +388,10 @@ JSON API：
 
 以下为当前实现的既定约束，部署前需了解：
 
-1. **建表由人工完成**：服务不再执行 `create_all`，启动前需按 `sql/` 下的 DDL 建好 `model_settings` 与 `prompt_templates`；表不存在时相关接口会直接报错。
+1. **建表由人工完成**：服务不再执行 `create_all`，启动前需按 `sql/` 下的 DDL 建好 `model_settings`、`prompt_templates` 与 `call_traces`；表不存在时相关接口会直接报错（审计落库失败仅告警）。
 2. **模型配置需初始化**：`model_settings` 为空时对话接口返回 `MODEL_NOT_CONFIGURED`，需执行 `sql/seed_model_settings.sql` 或调用 `POST /models/create`。
 3. **单价表需维护**：`app/config/pricing.py` 按模型名登记每百万 Token 单价；未登记的模型成本记 0 并输出 `price_missing` 告警日志。
-4. **审计数据在内存**：`CALL_TRACES` 随进程重启清空，长期留存需接入日志采集或落库。
-5. **流式接口为原始文本**：`/chat/v1/llm/stream` 直接透传上游增量文本，未封装 `data: {...}` 的 SSE 帧。
+4. **审计落库失败不阻断调用**：`call_traces` 不可写时只输出 `trace_persist_failed` 告警，接口仍正常返回。
+5. **SSE 错误帧**：流式开始后 HTTP 状态码已固定，路由层只能通过 `data: {"error": ...}` 帧传递错误，客户端需解析帧内容。
 6. **列表接口不返回密钥**：`GET /models/query/{group}` 使用摘要模型，`api_key` 不会出现在响应与 Redis 缓存中。
 7. **限流为进程内计数**：限流窗口保存在各进程内存，多 worker 部署时互不可见；需要全局精确限流时，应把窗口计数迁移到 Redis。

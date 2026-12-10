@@ -18,6 +18,7 @@ def _provider(create):
 
     provider = OpenAICompatibleProvider()
     provider._get_candidates = lambda: [_setting()]
+    provider._resolve_candidates = lambda requested_model: [_setting()]
     provider._build_client = lambda setting: (
         SimpleNamespace(responses=SimpleNamespace(create=create)),
         setting.model_name,

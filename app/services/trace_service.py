@@ -6,6 +6,8 @@ from ..config.pricing import PRICE_PER_MILLION
 from ..models.message import PromptSelection
 from ..models.trace import CallTrace
 from ..models.usage import Usage
+from ..orm.database import SessionLocal
+from ..orm.models import CallTraceRecord
 
 
 logger = logging.getLogger("llm_gateway")
@@ -54,6 +56,20 @@ def record_trace(
     )
     CALL_TRACES.append(trace)
     logger.info("llm_call_trace=%s", trace.model_dump_json())
+    _persist_trace(trace)
+
+
+def _persist_trace(trace: CallTrace) -> None:
+    """best-effort 落库：审计失败只告警，绝不反噬主调用链路。"""
+    db = SessionLocal()
+    try:
+        db.add(CallTraceRecord(**trace.model_dump()))
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.warning("trace_persist_failed request_id=%s", trace.request_id, exc_info=True)
+    finally:
+        db.close()
 
 
 def list_traces() -> list[CallTrace]:

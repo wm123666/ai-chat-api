@@ -2,6 +2,8 @@
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
+from sqlalchemy import or_
+
 from app.orm.database import SessionLocal
 from app.orm.models import ModelSetting
 
@@ -59,6 +61,29 @@ class Settings(BaseSettings):
         db = SessionLocal()
         try:
             return db.query(ModelSetting).filter(ModelSetting.is_primary == 0).first()
+        finally:
+            db.close()
+
+    def resolve_candidates(self, requested_model: str) -> list[ModelSetting]:
+        """按调用方传入的 model 解析候选链路。
+
+        先按逻辑组名 `model_group` 精确匹配（如 "prod-chat"），
+        再按物理模型名 `model_name` 匹配（如 "deepseek-chat"），
+        组内按主备与权重排序。没有匹配时返回空列表，由调用方回退默认主备。
+        """
+        db = SessionLocal()
+        try:
+            return (
+                db.query(ModelSetting)
+                .filter(
+                    or_(
+                        ModelSetting.model_group == requested_model,
+                        ModelSetting.model_name == requested_model,
+                    )
+                )
+                .order_by(ModelSetting.is_primary.desc(), ModelSetting.weight.desc())
+                .all()
+            )
         finally:
             db.close()
 
