@@ -21,6 +21,7 @@
 - Python 3.12 + FastAPI 0.165 + Starlette
 - SQLAlchemy 2.1 + PostgreSQL 16（驱动 `psycopg` 3）
 - Jinja2 3.1（模板渲染 + 管理页面）
+- jsonschema 4.26（结构化输出校验）
 - pydantic 2 / pydantic-settings
 - structlog（开发环境彩色控制台、生产环境 JSON）
 - Redis 6（模型配置缓存，不可用时自动降级为直连数据库）
@@ -375,6 +376,21 @@ JSON API：
 ### 调用审计
 
 `record_trace` 记录 `request_id`、请求模型、实际模型、模板名与版本、Token 用量、成本（`calculate_cost` 按实际模型单价计算）、总延迟、首 token 耗时（仅流式，未产出 token 时为 `null`）、尝试次数、状态与错误码，以 `llm_call_trace=` 前缀写结构化日志，并 best-effort 写入 `call_traces` 表。落库失败只告警，不影响主调用链；进程内仍保留 `CALL_TRACES` 供测试与调试。
+
+### 调用成功校验
+
+网关从四个层面判断一次上游调用是否成功，失败时统一转换为 `GatewayError` 并写入审计：
+
+| 层面 | 校验内容 | 错误码 / 处理 |
+|------|----------|---------------|
+| 连接 | DNS、连接失败、超时、连接中断 | `UPSTREAM_UNREACHABLE` / `UPSTREAM_TIMEOUT`，可重试 |
+| HTTP 状态码 | 429、5xx、408 等临时故障 | 触发指数退避重试 |
+| | 401 / 403 认证失败 | `AUTH_FAILED`，不重试，直接抛出 |
+| | 其它 4xx | `UPSTREAM_HTTP_ERROR`，不重试 |
+| 响应结构 | 非流式缺少 `choices` / `message.content`；流式事件缺少 `type`、未收到 `response.completed` 或没有任何增量 | `INVALID_UPSTREAM_RESPONSE` |
+| 输出内容 | 传了 `response_schema` 时，输出必须是合法 JSON 且通过 JSON Schema 校验 | `INVALID_JSON_OUTPUT` / `SCHEMA_VALIDATION_FAILED` |
+
+连接与状态码判定集中在 `app/core/retry.py`，结构校验与 Schema 校验在 `OpenAICompatibleProvider` 内完成；重试耗尽后抛出最后一次真实异常对应的错误码。
 
 ### 错误契约
 

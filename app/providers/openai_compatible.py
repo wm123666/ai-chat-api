@@ -4,6 +4,7 @@ import time
 import uuid
 from typing import Any, Literal
 
+from jsonschema import ValidationError, validate as validate_json_schema
 from openai import AsyncOpenAI
 
 from .protocol import Provider
@@ -12,8 +13,10 @@ from ..core.errors import GatewayError
 from ..core.rate_limiter import get_limiter
 from ..core.retry import (
     MAX_ATTEMPTS_PER_MODEL,
+    error_code_for,
     is_retryable,
     sleep_backoff,
+    to_gateway_error,
 )
 from ..models.request import LLMRequest
 from ..models.usage import Usage
@@ -94,6 +97,45 @@ class OpenAICompatibleProvider(Provider):
                 ]
         return request_data
 
+    @staticmethod
+    def _parse_completion(
+        completion: Any, response_schema: dict[str, Any] | None
+    ) -> tuple[str, Usage]:
+        """校验非流式 Chat 响应结构，并在提供 Schema 时校验输出 JSON 是否合规。"""
+        choices = getattr(completion, "choices", None)
+        if not choices:
+            raise GatewayError("INVALID_UPSTREAM_RESPONSE", "上游响应缺少 choices", 502)
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None)
+        if content is None:
+            raise GatewayError("INVALID_UPSTREAM_RESPONSE", "上游响应缺少 message.content", 502)
+        raw_usage = getattr(completion, "usage", None)
+        usage = Usage(
+            input_tokens=getattr(raw_usage, "prompt_tokens", 0) if raw_usage else 0,
+            output_tokens=getattr(raw_usage, "completion_tokens", 0) if raw_usage else 0,
+        )
+        if response_schema is not None:
+            OpenAICompatibleProvider._validate_schema(content, response_schema)
+        return content, usage
+
+    @staticmethod
+    def _validate_schema(content: str, response_schema: dict[str, Any]) -> None:
+        """校验模型输出既是合法 JSON，又满足调用方给出的 JSON Schema。"""
+        try:
+            payload = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise GatewayError(
+                "INVALID_JSON_OUTPUT", f"模型输出不是合法 JSON：{exc.msg}", 502
+            ) from exc
+        try:
+            validate_json_schema(payload, response_schema)
+        except ValidationError as exc:
+            raise GatewayError(
+                "SCHEMA_VALIDATION_FAILED",
+                f"模型输出不符合 response_schema：{exc.message}",
+                502,
+            ) from exc
+
     def _trace(
         self,
         request_id: str,
@@ -163,12 +205,7 @@ class OpenAICompatibleProvider(Provider):
                             request, model_name, model_config, response_schema, timeout_seconds
                         )
                     )
-                    content = completion.choices[0].message.content or ""
-                    raw_usage = completion.usage
-                    usage = Usage(
-                        input_tokens=raw_usage.prompt_tokens if raw_usage else 0,
-                        output_tokens=raw_usage.completion_tokens if raw_usage else 0,
-                    )
+                    content, usage = self._parse_completion(completion, response_schema)
                 except Exception as exc:
                     last_exc = exc
                     self._trace(
@@ -179,10 +216,10 @@ class OpenAICompatibleProvider(Provider):
                         actual_model=model_name,
                         usage=usage,
                         started=started,
-                        error_code=exc.__class__.__name__,
+                        error_code=error_code_for(exc),
                     )
                     if not is_retryable(exc):
-                        raise
+                        raise to_gateway_error(exc) or exc
                     if model_attempt < MAX_ATTEMPTS_PER_MODEL:
                         # 同一模型可重试错误：指数退避后再试，耗尽后才切换备用模型
                         await sleep_backoff(model_attempt)
@@ -203,7 +240,7 @@ class OpenAICompatibleProvider(Provider):
                 return model_name, content, usage
         if last_exc is not None:
             # 已产生真实调用失败时保留原始异常，避免被误报为限流
-            raise last_exc
+            raise to_gateway_error(last_exc) or last_exc
         self._record_rate_limited(request_id, request)
         raise GatewayError("RATE_LIMITED", "所有候选模型均已触发限流，请稍后重试", 429)
 
@@ -254,12 +291,14 @@ class OpenAICompatibleProvider(Provider):
                                 input_tokens=getattr(raw_usage, "prompt_tokens", 0) or 0,
                                 output_tokens=getattr(raw_usage, "completion_tokens", 0) or 0,
                             )
-                        choice = chunk.choices[0] if chunk.choices else None
-                        if choice and choice.delta.content:
+                        choices = getattr(chunk, "choices", None) or []
+                        choice = choices[0] if choices else None
+                        content = getattr(getattr(choice, "delta", None), "content", None)
+                        if content:
                             # 只记录首个 token 的耗时，用于衡量首字延迟
                             if first_token_ms is None:
                                 first_token_ms = int((time.perf_counter() - started) * 1000)
-                            yield choice.delta.content
+                            yield content
                             yielded_any = True
                 except Exception as exc:
                     last_exc = exc
@@ -271,12 +310,12 @@ class OpenAICompatibleProvider(Provider):
                         actual_model=model_name,
                         usage=usage,
                         started=started,
-                        error_code=exc.__class__.__name__,
+                        error_code=error_code_for(exc),
                         first_token_ms=first_token_ms,
                     )
                     # 已向客户端输出内容后断流不再重试，避免重复推送
                     if yielded_any or not is_retryable(exc):
-                        raise
+                        raise to_gateway_error(exc) or exc
                     if model_attempt < MAX_ATTEMPTS_PER_MODEL:
                         await sleep_backoff(model_attempt)
                         continue
@@ -284,6 +323,21 @@ class OpenAICompatibleProvider(Provider):
                 finally:
                     # 流结束时（含客户端提前断开）归还并发，按已收集用量登记 TPM
                     limiter.release(usage.input_tokens + usage.output_tokens)
+                if not yielded_any:
+                    # 流正常结束却没有任何增量内容，视为上游响应结构异常
+                    self._trace(
+                        request_id,
+                        request,
+                        attempt=total_attempt,
+                        status="failed",
+                        actual_model=model_name,
+                        usage=usage,
+                        started=started,
+                        error_code="INVALID_UPSTREAM_RESPONSE",
+                    )
+                    raise GatewayError(
+                        "INVALID_UPSTREAM_RESPONSE", "上游流式响应未返回任何内容", 502
+                    )
                 self._trace(
                     request_id,
                     request,
@@ -296,7 +350,7 @@ class OpenAICompatibleProvider(Provider):
                 )
                 return
         if last_exc is not None:
-            raise last_exc
+            raise to_gateway_error(last_exc) or last_exc
         self._record_rate_limited(request_id, request)
         raise GatewayError("RATE_LIMITED", "所有候选模型均已触发限流，请稍后重试", 429)
 
@@ -402,7 +456,13 @@ class OpenAICompatibleProvider(Provider):
                         )
                     )
                     content = self._extract_responses_text(response)
+                    if not content:
+                        raise GatewayError(
+                            "INVALID_UPSTREAM_RESPONSE", "上游 Responses 响应缺少输出文本", 502
+                        )
                     usage = self._extract_responses_usage(getattr(response, "usage", None))
+                    if response_schema is not None:
+                        self._validate_schema(content, response_schema)
                 except Exception as exc:
                     last_exc = exc
                     self._trace(
@@ -413,10 +473,10 @@ class OpenAICompatibleProvider(Provider):
                         actual_model=model_name,
                         usage=usage,
                         started=started,
-                        error_code=exc.__class__.__name__,
+                        error_code=error_code_for(exc),
                     )
                     if not is_retryable(exc):
-                        raise
+                        raise to_gateway_error(exc) or exc
                     if model_attempt < MAX_ATTEMPTS_PER_MODEL:
                         await sleep_backoff(model_attempt)
                         continue
@@ -435,7 +495,7 @@ class OpenAICompatibleProvider(Provider):
                 )
                 return model_name, content, usage
         if last_exc is not None:
-            raise last_exc
+            raise to_gateway_error(last_exc) or last_exc
         self._record_rate_limited(request_id, request)
         raise GatewayError("RATE_LIMITED", "所有候选模型均已触发限流，请稍后重试", 429)
 
@@ -472,6 +532,7 @@ class OpenAICompatibleProvider(Provider):
                 started = time.perf_counter()
                 usage = Usage(input_tokens=0, output_tokens=0)
                 first_token_ms: int | None = None
+                saw_completed = False
                 try:
                     response = await client.responses.create(
                         **self._build_responses_request(
@@ -481,6 +542,10 @@ class OpenAICompatibleProvider(Provider):
                     )
                     async for event in response:
                         event_type = getattr(event, "type", "")
+                        if not event_type:
+                            raise GatewayError(
+                                "INVALID_UPSTREAM_RESPONSE", "上游流式事件缺少 type 字段", 502
+                            )
                         if event_type == "response.output_text.delta":
                             delta = getattr(event, "delta", "") or ""
                             if not delta:
@@ -491,10 +556,14 @@ class OpenAICompatibleProvider(Provider):
                             yielded_any = True
                         elif event_type == "response.completed":
                             # 流结束时最后一个事件携带完整用量
+                            saw_completed = True
                             completed = getattr(event, "response", None)
                             usage = self._extract_responses_usage(
                                 getattr(completed, "usage", None)
                             )
+                        else:
+                            # 其它生命周期事件（created / in_progress 等）不属于异常
+                            logger.debug("responses_event_ignored type=%s", event_type)
                 except Exception as exc:
                     last_exc = exc
                     self._trace(
@@ -505,11 +574,11 @@ class OpenAICompatibleProvider(Provider):
                         actual_model=model_name,
                         usage=usage,
                         started=started,
-                        error_code=exc.__class__.__name__,
+                        error_code=error_code_for(exc),
                         first_token_ms=first_token_ms,
                     )
                     if yielded_any or not is_retryable(exc):
-                        raise
+                        raise to_gateway_error(exc) or exc
                     if model_attempt < MAX_ATTEMPTS_PER_MODEL:
                         await sleep_backoff(model_attempt)
                         continue
@@ -517,6 +586,25 @@ class OpenAICompatibleProvider(Provider):
                 finally:
                     # 流结束或客户端断开时归还并发，并按已收集用量登记 TPM
                     limiter.release(usage.input_tokens + usage.output_tokens)
+                if not saw_completed or not yielded_any:
+                    # 未收到完成事件或没有任何增量，说明流被截断或协议异常
+                    error_detail = (
+                        "上游流式响应缺少 response.completed，可能被中断"
+                        if not saw_completed
+                        else "上游流式响应未返回任何内容"
+                    )
+                    self._trace(
+                        request_id,
+                        request,
+                        attempt=total_attempt,
+                        status="failed",
+                        actual_model=model_name,
+                        usage=usage,
+                        started=started,
+                        error_code="INVALID_UPSTREAM_RESPONSE",
+                        first_token_ms=first_token_ms,
+                    )
+                    raise GatewayError("INVALID_UPSTREAM_RESPONSE", error_detail, 502)
                 self._trace(
                     request_id,
                     request,
@@ -529,6 +617,6 @@ class OpenAICompatibleProvider(Provider):
                 )
                 return
         if last_exc is not None:
-            raise last_exc
+            raise to_gateway_error(last_exc) or last_exc
         self._record_rate_limited(request_id, request)
         raise GatewayError("RATE_LIMITED", "所有候选模型均已触发限流，请稍后重试", 429)

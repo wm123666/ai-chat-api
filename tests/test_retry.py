@@ -108,3 +108,60 @@ def test_non_retryable_error_raises_without_retry(client):
         _run(_provider([primary], create))
 
     assert calls == ["primary-model"]
+
+
+class _FakeStatusError(Exception):
+    """模拟带 HTTP 状态码的供应商异常。"""
+
+    def __init__(self, status_code: int):
+        super().__init__(f"http {status_code}")
+        self.status_code = status_code
+
+
+def test_5xx_is_retried_then_succeeds(client):
+    primary = _setting("primary-model")
+    calls: list[str] = []
+
+    async def create(**kwargs):
+        calls.append(kwargs["model"])
+        if len(calls) < 3:
+            raise _FakeStatusError(503)
+        return _ok_response("ok")
+
+    model_name, content, _ = _run(_provider([primary], create))
+
+    assert calls == ["primary-model"] * 3
+    assert (model_name, content) == ("primary-model", "ok")
+
+
+def test_429_is_retryable(client):
+    primary = _setting("primary-model")
+    calls: list[str] = []
+
+    async def create(**kwargs):
+        calls.append(kwargs["model"])
+        if len(calls) == 1:
+            raise _FakeStatusError(429)
+        return _ok_response("ok")
+
+    model_name, _, _ = _run(_provider([primary], create))
+
+    assert calls == ["primary-model", "primary-model"]
+    assert model_name == "primary-model"
+
+
+def test_auth_failure_is_not_retried(client):
+    from app.core.errors import GatewayError
+
+    primary = _setting("primary-model")
+    calls: list[str] = []
+
+    async def create(**kwargs):
+        calls.append(kwargs["model"])
+        raise _FakeStatusError(401)
+
+    with pytest.raises(GatewayError) as exc_info:
+        _run(_provider([primary], create))
+
+    assert exc_info.value.code == "AUTH_FAILED"
+    assert calls == ["primary-model"]
