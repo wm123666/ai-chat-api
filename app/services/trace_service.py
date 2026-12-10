@@ -15,7 +15,11 @@ CALL_TRACES: list[CallTrace] = []
 
 def calculate_cost(model: str, usage: Usage) -> float:
     """按实际模型和输入输出 Token 计算本次调用成本。"""
-    price = PRICE_PER_MILLION[model]
+    price = PRICE_PER_MILLION.get(model)
+    if price is None:
+        # 未登记单价的模型不阻断调用，记 0 成本并告警，避免审计逻辑反噬主链路
+        logger.warning("price_missing model=%s", model)
+        return 0.0
     return (usage.input_tokens * price["input"] + usage.output_tokens * price["output"]) / 1_000_000
 
 

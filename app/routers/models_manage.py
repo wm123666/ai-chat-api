@@ -5,6 +5,12 @@ from sqlalchemy.orm import Session
 from starlette import status
 
 from app.cache.redis_cache import invalidate_cache, get_models_from_cache, set_models_to_cache
+from app.models.model import (
+    ModelSettingCreate,
+    ModelSettingOut,
+    ModelSettingSummary,
+    ModelSettingUpdate,
+)
 from app.orm.schemas import SessionLocal, ModelSetting
 
 # --- DB Dependency ---
@@ -20,8 +26,8 @@ def get_db():
 router = APIRouter(prefix="/models", tags=["models_manage"])
 
 
-@router.post("/create", response_model=ModelSetting)
-def create_model(model: ModelSetting, db: Session = Depends(get_db)):
+@router.post("/create", response_model=ModelSettingOut)
+def create_model(model: ModelSettingCreate, db: Session = Depends(get_db)):
     """
     新增模型配置
     逻辑：如果设置为 Primary，则将该组内其他模型降级为 Secondary
@@ -34,7 +40,7 @@ def create_model(model: ModelSetting, db: Session = Depends(get_db)):
         ).update({"is_primary": 0})
 
     # 2. 创建新模型
-    db_model = ModelSetting(**model.dict())
+    db_model = ModelSetting(**model.model_dump())
     db.add(db_model)
     db.commit()
     db.refresh(db_model)
@@ -45,7 +51,7 @@ def create_model(model: ModelSetting, db: Session = Depends(get_db)):
     return db_model
 
 
-@router.get("/query/{model_group}", response_model=List[ModelSetting])
+@router.get("/query/{model_group}", response_model=List[ModelSettingSummary])
 def get_model_list(model_group: str, db: Session = Depends(get_db)):
     """
     查询指定逻辑模型组下的所有物理模型配置
@@ -61,7 +67,7 @@ def get_model_list(model_group: str, db: Session = Depends(get_db)):
         ModelSetting.model_group == model_group
     ).order_by(ModelSetting.is_primary.desc(), ModelSetting.weight.desc()).all()
 
-    # 3. 写入缓存
+    # 3. 写入缓存（不含 api_key，避免密钥进入 Redis）
     # 将 ORM 对象转为字典列表以便 JSON 序列化
     models_data = [
         {
@@ -69,8 +75,11 @@ def get_model_list(model_group: str, db: Session = Depends(get_db)):
             "model_group": m.model_group,
             "model_name": m.model_name,
             "provider": m.provider,
+            "base_url": m.base_url,
             "is_primary": m.is_primary,
-            "weight": m.weight
+            "weight": m.weight,
+            "extra_params": m.extra_params or {},
+            "created_at": m.created_at.isoformat() if m.created_at else None,
         } for m in models
     ]
     set_models_to_cache(model_group, models_data)
@@ -79,14 +88,14 @@ def get_model_list(model_group: str, db: Session = Depends(get_db)):
 
 
 # 3. 更新模型配置 (局部更新)
-@router.put("/models/{model_id}", response_model=ModelSetting)
-def update_model(model_id: str, model_update: ModelSetting, db: Session = Depends(get_db)):
+@router.put("/models/{model_id}", response_model=ModelSettingOut)
+def update_model(model_id: str, model_update: ModelSettingUpdate, db: Session = Depends(get_db)):
     db_model = db.query(ModelSetting).filter(ModelSetting.id == model_id).first()
     if not db_model:
         raise HTTPException(status_code=404, detail="Model not found")
 
     # 获取更新数据，排除未提供的字段
-    update_data = model_update.dict(exclude_unset=True)
+    update_data = model_update.model_dump(exclude_unset=True)
 
     for key, value in update_data.items():
         setattr(db_model, key, value)
@@ -118,7 +127,7 @@ def delete_model(model_id: str, db: Session = Depends(get_db)):
 
 
 # 5. 主备模型切换 (核心逻辑)
-@router.post("/models/{model_id}/promote", response_model=ModelSetting)
+@router.post("/models/{model_id}/promote", response_model=ModelSettingOut)
 def promote_model(model_id: str, db: Session = Depends(get_db)):
     """
     将指定的备用模型提升为主模型，原主模型自动降级为备用模型

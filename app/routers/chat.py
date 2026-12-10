@@ -1,10 +1,12 @@
 # app/routers/chat.py
 """聊天相关路由"""
 from fastapi import APIRouter, HTTPException
+import time
 import uuid
 
 from starlette.responses import StreamingResponse
 
+from app.core.errors import GatewayError
 from app.models import LLMResponse
 from app.models.request import LLMRequest
 from app.models.schemas import ModelConfig
@@ -46,12 +48,15 @@ async def chat(request: LLMRequest):
         )
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
         request.messages = build_messages(request)
-        model_name, content, usage = gateway_provider.complete(
+        started = time.perf_counter()
+        model_name, content, usage = await gateway_provider.complete(
             request, model_config, request.timeout_seconds, request.response_schema
         )
+        latency_ms = int((time.perf_counter() - started) * 1000)
         logger.info(
             "chat_stream.completed",
             model_name=model_name,
+            latency_ms=latency_ms,
         )
 
         return LLMResponse(
@@ -59,8 +64,11 @@ async def chat(request: LLMRequest):
             model=model_name,
             content=content,
             usage=usage,
+            latency_ms=latency_ms,
         )
 
+    except GatewayError:
+        raise
     except Exception as e:
         logger.error("chat.unexpected_error", error=str(e))
         raise HTTPException(status_code=500, detail=f"服务器内部错误: {e}")
@@ -91,6 +99,8 @@ async def chat_stream(request: LLMRequest):
                 "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
             },
         )
+    except GatewayError:
+        raise
     except Exception as e:
         logger.error("chat_stream.unexpected_error", error=str(e))
         raise HTTPException(status_code=500, detail=f"服务器内部错误: {e}")

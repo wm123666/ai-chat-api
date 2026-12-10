@@ -34,7 +34,7 @@ class ModelSetting(Base):
     is_primary = Column(Integer, default=0)                   # 是否为主模型
     weight = Column(Integer, default=100)                         # 负载均衡权重
     extra_params = Column(JSON, default=dict)                     # 扩展参数 (如超时、重试次数)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
 class PromptTemplate(Base):
