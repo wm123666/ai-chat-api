@@ -6,108 +6,120 @@ import pytest
 
 from app.models.model_config import ModelConfig
 from app.models.request import LLMRequest
+from app.models.usage import Usage
+from app.providers.gateway import LLMGateway
 
 
-def _setting(model_name: str, primary: int = 1):
+def _setting(model_name: str, provider: str = "fake") -> SimpleNamespace:
     return SimpleNamespace(
         id=f"{model_name}-{uuid.uuid4().hex[:8]}",
         model_name=model_name,
+        provider=provider,
         api_key="k",
         base_url=None,
-        is_primary=primary,
+        is_primary=1,
         extra_params={},
     )
 
 
-def _provider(candidates, create):
-    from app.providers.openai_compatible import OpenAICompatibleProvider
+class _FakeAdapter:
+    """无状态假适配器，把调用委派给 behavior 并记录实际尝试的模型名。"""
 
-    provider = OpenAICompatibleProvider()
-    provider._get_candidates = lambda: candidates
-    provider._resolve_candidates = lambda requested_model: candidates
-    provider._build_client = lambda setting: (
-        SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))),
-        setting.model_name,
-    )
-    return provider
+    def __init__(self, behavior):
+        self.calls: list[str] = []
+        self._behavior = behavior
+
+    async def complete(
+        self, request, model_setting, model_config, timeout_seconds, response_schema
+    ):
+        self.calls.append(model_setting.model_name)
+        content = await self._behavior(model_setting.model_name, len(self.calls))
+        return content, Usage(input_tokens=1, output_tokens=1)
+
+    async def stream(
+        self, request, model_setting, model_config, timeout_seconds, response_schema, sink
+    ):
+        self.calls.append(model_setting.model_name)
+        yield "ok"
+
+
+async def _ok(model_name: str, attempt: int) -> str:
+    return "ok"
+
+
+def _gateway(candidates, adapter, get_adapter=None):
+    gateway = LLMGateway()
+    gateway._resolve_candidates = lambda requested_model: candidates
+    gateway._get_adapter = get_adapter or (lambda model_setting: adapter)
+    return gateway
 
 
 def _request():
     return LLMRequest(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
 
 
-def _ok_response(text: str = "ok"):
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
-        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
-    )
-
-
-def _run(provider):
+def _run(gateway):
     return asyncio.run(
-        provider.complete(_request(), ModelConfig(supports_structured_output=True), 5, None)
+        gateway.complete(_request(), ModelConfig(supports_structured_output=True), 5, None)
     )
 
 
 @pytest.fixture(autouse=True)
 def _no_sleep(monkeypatch):
     """测试中跳过真实退避等待，只验证重试顺序与次数。"""
-    import app.providers.openai_compatible as provider_module
+    import app.providers.gateway as gateway_module
 
     async def _fake_sleep(attempt: int) -> None:
         return None
 
-    monkeypatch.setattr(provider_module, "sleep_backoff", _fake_sleep)
+    monkeypatch.setattr(gateway_module, "sleep_backoff", _fake_sleep)
 
 
 def test_same_model_retries_before_switching_backup(client):
     primary = _setting("primary-model")
-    calls: list[str] = []
 
-    async def create(**kwargs):
-        calls.append(kwargs["model"])
-        if len(calls) < 3:
+    async def behavior(model_name: str, attempt: int) -> str:
+        if attempt < 3:
             raise TimeoutError("transient")
-        return _ok_response("done")
+        return "done"
 
-    model_name, content, _ = _run(_provider([primary], create))
+    adapter = _FakeAdapter(behavior)
+    model_name, content, _ = _run(_gateway([primary], adapter))
 
-    assert calls == ["primary-model"] * 3
+    assert adapter.calls == ["primary-model"] * 3
     assert model_name == "primary-model"
     assert content == "done"
 
 
 def test_exhausted_retries_switch_to_backup(client):
     primary = _setting("primary-model")
-    backup = _setting("backup-model", primary=0)
-    calls: list[str] = []
+    backup = _setting("backup-model")
 
-    async def create(**kwargs):
-        calls.append(kwargs["model"])
-        if kwargs["model"] == "primary-model":
+    async def behavior(model_name: str, attempt: int) -> str:
+        if model_name == "primary-model":
             raise TimeoutError("still down")
-        return _ok_response("backup-ok")
+        return "backup-ok"
 
-    model_name, content, _ = _run(_provider([primary, backup], create))
+    adapter = _FakeAdapter(behavior)
+    model_name, content, _ = _run(_gateway([primary, backup], adapter))
 
     # 主模型 3 次（含首次）全部失败后才切换备用模型
-    assert calls == ["primary-model"] * 3 + ["backup-model"]
+    assert adapter.calls == ["primary-model"] * 3 + ["backup-model"]
     assert model_name == "backup-model"
     assert content == "backup-ok"
 
 
 def test_non_retryable_error_raises_without_retry(client):
     primary = _setting("primary-model")
-    calls: list[str] = []
 
-    async def create(**kwargs):
-        calls.append(kwargs["model"])
+    async def behavior(model_name: str, attempt: int) -> str:
         raise ValueError("bad request")
 
+    adapter = _FakeAdapter(behavior)
     with pytest.raises(ValueError):
-        _run(_provider([primary], create))
+        _run(_gateway([primary], adapter))
 
-    assert calls == ["primary-model"]
+    assert adapter.calls == ["primary-model"]
 
 
 class _FakeStatusError(Exception):
@@ -120,33 +132,31 @@ class _FakeStatusError(Exception):
 
 def test_5xx_is_retried_then_succeeds(client):
     primary = _setting("primary-model")
-    calls: list[str] = []
 
-    async def create(**kwargs):
-        calls.append(kwargs["model"])
-        if len(calls) < 3:
+    async def behavior(model_name: str, attempt: int) -> str:
+        if attempt < 3:
             raise _FakeStatusError(503)
-        return _ok_response("ok")
+        return "ok"
 
-    model_name, content, _ = _run(_provider([primary], create))
+    adapter = _FakeAdapter(behavior)
+    model_name, content, _ = _run(_gateway([primary], adapter))
 
-    assert calls == ["primary-model"] * 3
+    assert adapter.calls == ["primary-model"] * 3
     assert (model_name, content) == ("primary-model", "ok")
 
 
 def test_429_is_retryable(client):
     primary = _setting("primary-model")
-    calls: list[str] = []
 
-    async def create(**kwargs):
-        calls.append(kwargs["model"])
-        if len(calls) == 1:
+    async def behavior(model_name: str, attempt: int) -> str:
+        if attempt == 1:
             raise _FakeStatusError(429)
-        return _ok_response("ok")
+        return "ok"
 
-    model_name, _, _ = _run(_provider([primary], create))
+    adapter = _FakeAdapter(behavior)
+    model_name, _, _ = _run(_gateway([primary], adapter))
 
-    assert calls == ["primary-model", "primary-model"]
+    assert adapter.calls == ["primary-model", "primary-model"]
     assert model_name == "primary-model"
 
 
@@ -154,14 +164,80 @@ def test_auth_failure_is_not_retried(client):
     from app.core.errors import GatewayError
 
     primary = _setting("primary-model")
-    calls: list[str] = []
 
-    async def create(**kwargs):
-        calls.append(kwargs["model"])
+    async def behavior(model_name: str, attempt: int) -> str:
         raise _FakeStatusError(401)
 
+    adapter = _FakeAdapter(behavior)
     with pytest.raises(GatewayError) as exc_info:
-        _run(_provider([primary], create))
+        _run(_gateway([primary], adapter))
 
     assert exc_info.value.code == "AUTH_FAILED"
-    assert calls == ["primary-model"]
+    assert adapter.calls == ["primary-model"]
+
+
+def test_unregistered_provider_skips_to_next_candidate(client):
+    """单个候选的 provider 未注册时，不应中断整条候选链。"""
+    from app.providers import get_provider
+
+    broken = _setting("broken-model", provider="not-registered")
+    healthy = _setting("healthy-model")
+    adapter = _FakeAdapter(_ok)
+
+    def get_adapter(model_setting):
+        if model_setting.provider == "not-registered":
+            return get_provider(model_setting.provider)
+        return adapter
+
+    model_name, content, _ = _run(
+        _gateway([broken, healthy], adapter, get_adapter=get_adapter)
+    )
+
+    assert model_name == "healthy-model"
+    assert content == "ok"
+    assert adapter.calls == ["healthy-model"]
+
+
+def test_unregistered_provider_skips_to_next_candidate_in_stream(client):
+    """流式编排同样应在适配器不可用时切到下一个候选。"""
+    from app.providers import get_provider
+
+    broken = _setting("broken-model", provider="not-registered")
+    healthy = _setting("healthy-model")
+    adapter = _FakeAdapter(_ok)
+
+    def get_adapter(model_setting):
+        if model_setting.provider == "not-registered":
+            return get_provider(model_setting.provider)
+        return adapter
+
+    gateway = _gateway([broken, healthy], adapter, get_adapter=get_adapter)
+
+    async def collect():
+        return [
+            piece
+            async for piece in gateway.stream(
+                _request(), ModelConfig(supports_structured_output=True), 5, None
+            )
+        ]
+
+    assert asyncio.run(collect()) == ["ok"]
+    assert adapter.calls == ["healthy-model"]
+
+
+def test_all_providers_unregistered_raises(client):
+    from app.core.errors import GatewayError
+    from app.providers import get_provider
+
+    broken = _setting("broken-model", provider="not-registered")
+    adapter = _FakeAdapter(_ok)
+    gateway = _gateway(
+        [broken],
+        adapter,
+        get_adapter=lambda model_setting: get_provider(model_setting.provider),
+    )
+
+    with pytest.raises(GatewayError) as exc_info:
+        _run(gateway)
+
+    assert exc_info.value.code == "PROVIDER_NOT_SUPPORTED"

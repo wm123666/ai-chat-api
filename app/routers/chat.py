@@ -13,15 +13,19 @@ from app.core.errors import GatewayError
 from app.models import LLMResponse
 from app.models.request import LLMRequest
 from app.models.model_config import ModelConfig
-from app.providers import get_provider
+from app.providers.gateway import LLMGateway
 from app.services.prompt_service import build_messages
 import structlog
 
 logger = structlog.get_logger()
 router = APIRouter(prefix="/chat", tags=["Chat"])
 
-# 通过适配器注册表获取默认供应商实现，后续接入新协议只需注册新适配器
-gateway_provider = get_provider("openai")
+# 网关编排层实例：按 request.model 动态解析候选模型，再按 model.provider 选适配器。
+# 接入新供应商只需实现 Provider 并注册，此处无需改动。
+gateway_provider = LLMGateway()
+
+# 请求级默认能力；具体模型可在 model_settings.extra_params 中覆盖
+DEFAULT_MODEL_CONFIG = ModelConfig(supports_structured_output=True)
 
 SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -58,9 +62,7 @@ async def chat(request: LLMRequest):
     }
     """
     try:
-        model_config = ModelConfig(
-            supports_structured_output=True,
-        )
+        model_config = DEFAULT_MODEL_CONFIG
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
         request.messages = build_messages(request)
 
@@ -111,17 +113,14 @@ async def chat_stream(request: LLMRequest):
     响应格式: Server - Sent Events
     每条事件格式: data: {"token": "Hello"}\\n\\n
     最终事件: data: [DONE]\\n\\n
-
-
     """
-
 # 强制 stream 模式（忽略请求体中的 stream 字段）
     request.stream = True
 
     try:
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
         request.messages = build_messages(request)
-        model_config = ModelConfig(supports_structured_output=True)
+        model_config = DEFAULT_MODEL_CONFIG
         return StreamingResponse(
             _sse_stream(
                 gateway_provider.stream(
@@ -151,7 +150,7 @@ async def responses(request: LLMRequest):
         )
 
     try:
-        model_config = ModelConfig(supports_structured_output=True)
+        model_config = DEFAULT_MODEL_CONFIG
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
         request.messages = build_messages(request)
         started = time.perf_counter()
@@ -192,7 +191,7 @@ async def responses_stream(request: LLMRequest):
     try:
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
         request.messages = build_messages(request)
-        model_config = ModelConfig(supports_structured_output=True)
+        model_config = DEFAULT_MODEL_CONFIG
         return StreamingResponse(
             _sse_stream(
                 gateway_provider.stream_responses(

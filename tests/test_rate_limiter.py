@@ -54,7 +54,8 @@ def test_primary_rate_limited_falls_back_to_backup(client):
     from app.core.rate_limiter import get_limiter
     from app.models.request import LLMRequest
     from app.models.model_config import ModelConfig
-    from app.providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.usage import Usage
+    from app.providers.gateway import LLMGateway
 
     primary = SimpleNamespace(
         id=f"primary-{uuid.uuid4().hex[:8]}",
@@ -71,34 +72,29 @@ def test_primary_rate_limited_falls_back_to_backup(client):
         extra_params={},
     )
     # 占满主模型的并发名额，模拟它正在处理请求
-    assert get_limiter(primary).try_acquire() is True
+    limiter = get_limiter(primary)
+    assert limiter.try_acquire() is True
 
     called_models: list[str] = []
 
-    class FakeCompletions:
-        async def create(self, **kwargs):
-            called_models.append(kwargs["model"])
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
-                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
-            )
+    class FakeAdapter:
+        async def complete(
+            self, request, model_setting, model_config, timeout_seconds, response_schema
+        ):
+            called_models.append(model_setting.model_name)
+            return "ok", Usage(input_tokens=1, output_tokens=1)
 
-    provider = OpenAICompatibleProvider()
-    provider._get_candidates = lambda: [primary, backup]
-    provider._resolve_candidates = lambda requested_model: [primary, backup]
-    provider._build_client = lambda setting: (
-        SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
-        setting.model_name,
-    )
+    adapter = FakeAdapter()
+    gateway = LLMGateway()
+    gateway._resolve_candidates = lambda requested_model: [primary, backup]
+    gateway._get_adapter = lambda model_setting: adapter
     request = LLMRequest(model="deepseek", messages=[{"role": "user", "content": "hi"}])
     try:
         model_name, content, _ = asyncio.run(
-            provider.complete(
-                request, ModelConfig(supports_structured_output=True), 5, None
-            )
+            gateway.complete(request, ModelConfig(supports_structured_output=True), 5, None)
         )
     finally:
-        get_limiter(primary).release()
+        limiter.release()
 
     assert model_name == "gpt-4o-mini"
     assert content == "ok"
@@ -110,7 +106,8 @@ def test_all_candidates_rate_limited_returns_429(client):
     from app.core.rate_limiter import get_limiter
     from app.models.request import LLMRequest
     from app.models.model_config import ModelConfig
-    from app.providers.openai_compatible import OpenAICompatibleProvider
+    from app.models.usage import Usage
+    from app.providers.gateway import LLMGateway
 
     candidates = [
         SimpleNamespace(
@@ -121,21 +118,26 @@ def test_all_candidates_rate_limited_returns_429(client):
             extra_params={"max_concurrency": 1},
         )
     ]
-    assert get_limiter(candidates[0]).try_acquire() is True
+    limiter = get_limiter(candidates[0])
+    assert limiter.try_acquire() is True
 
-    provider = OpenAICompatibleProvider()
-    provider._get_candidates = lambda: candidates
-    provider._resolve_candidates = lambda requested_model: candidates
+    class FakeAdapter:
+        async def complete(
+            self, request, model_setting, model_config, timeout_seconds, response_schema
+        ):
+            raise AssertionError("限流模型不应发生真实调用")
+
+    gateway = LLMGateway()
+    gateway._resolve_candidates = lambda requested_model: candidates
+    gateway._get_adapter = lambda model_setting: FakeAdapter()
     request = LLMRequest(model="deepseek", messages=[{"role": "user", "content": "hi"}])
     try:
         with pytest.raises(GatewayError) as exc_info:
             asyncio.run(
-                provider.complete(
-                    request, ModelConfig(supports_structured_output=True), 5, None
-                )
+                gateway.complete(request, ModelConfig(supports_structured_output=True), 5, None)
             )
     finally:
-        get_limiter(candidates[0]).release()
+        limiter.release()
 
     assert exc_info.value.code == "RATE_LIMITED"
     assert exc_info.value.status_code == 429

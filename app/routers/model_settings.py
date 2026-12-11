@@ -13,6 +13,7 @@ from app.models.model_setting import (
 )
 from app.orm.database import get_db
 from app.orm.models import ModelSetting
+from app.providers import is_provider_registered
 
 
 # --- API Endpoints ---
@@ -25,6 +26,11 @@ def create_model(model: ModelSettingCreate, db: Session = Depends(get_db)):
     新增模型配置
     逻辑：如果设置为 Primary，则将该组内其他模型降级为 Secondary
     """
+    if not is_provider_registered(model.provider):
+        raise HTTPException(
+            status_code=400, detail=f"Unsupported provider: {model.provider}"
+        )
+
     # 1. 如果新增的是主模型，先取消该组内原有的主模型
     if model.is_primary == 1:
         db.query(ModelSetting).filter(
@@ -89,6 +95,10 @@ def update_model(model_id: str, model_update: ModelSettingUpdate, db: Session = 
 
     # 获取更新数据，排除未提供的字段
     update_data = model_update.model_dump(exclude_unset=True)
+
+    provider = update_data.get("provider")
+    if provider is not None and not is_provider_registered(provider):
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
     for key, value in update_data.items():
         setattr(db_model, key, value)

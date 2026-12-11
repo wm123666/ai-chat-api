@@ -1,7 +1,7 @@
 """单模型限流：TPM（每分钟 Token）+ TPS（每秒请求）+ 并发数组合控制。
 
 ## 策略来源
-限流配额存放在 `ModelSetting.extra_params`（JSON）里，例如：
+限流配额存放在模型配置的 `extra_params`（JSON）里，例如：
     {"tpm": 200000, "tps": 10, "max_concurrency": 5}
 
 三个维度相互独立、可任意省略，省略即该维度不限制：
@@ -11,8 +11,8 @@
 
 ## 与主备切换的配合
 本模块只回答"现在能不能发给这个模型"，不做排队等待。
-`OpenAICompatibleProvider` 拿到 False 后会跳过当前模型、改用候选链上的下一个模型；
-全部候选都被限流时才由 Provider 返回 429 RATE_LIMITED。
+`LLMGateway` 拿到 False 后会跳过当前模型、改用候选链上的下一个模型；
+全部候选都被限流时才由网关返回 429 RATE_LIMITED。
 这样限流与故障重试共用同一条 fallback 路径，避免请求把网关连接池堵死。
 
 ## 口径说明
@@ -28,7 +28,7 @@ TPM 统计的是"已完成调用"的实际 Token 用量（见 `release`），
 import time
 from collections import deque
 
-from ..orm.models import ModelSetting
+from ..models.model_target import ModelTarget
 
 # TPM 窗口长度：与"每分钟 Token"的定义保持一致
 _TOKEN_WINDOW_SECONDS = 60.0
@@ -66,7 +66,7 @@ class RateLimitPolicy:
 
     @classmethod
     def from_extra_params(cls, extra_params: dict | None) -> "RateLimitPolicy":
-        """从 `ModelSetting.extra_params` 解析策略，缺失或非法字段按不限制处理。"""
+        """从 `extra_params` 解析策略，缺失或非法字段按不限制处理。"""
         data = extra_params or {}
         return cls(
             tpm=_positive_int(data.get("tpm")),
@@ -161,19 +161,19 @@ class ModelRateLimiter:
             self._tokens_in_window += tokens
 
 
-# 进程内单例注册表：key 为 ModelSetting.id，容量等于模型配置数量，不会无限增长
+# 进程内单例注册表：key 为模型 id，容量等于模型配置数量，不会无限增长
 _LIMITERS: dict[str, ModelRateLimiter] = {}
 
 
-def get_limiter(model_setting: ModelSetting) -> ModelRateLimiter:
+def get_limiter(target: ModelTarget) -> ModelRateLimiter:
     """按模型 id 取限流器；extra_params 变更时重建，保证配置热更新生效。
 
     重建意味着窗口计数清零——这是可接受的：配额调整本身就意味着统计口径变化。
     同一模型连续调用会复用同一个实例，从而共享并发与速率窗口。
     """
-    policy = RateLimitPolicy.from_extra_params(model_setting.extra_params)
-    limiter = _LIMITERS.get(model_setting.id)
+    policy = RateLimitPolicy.from_extra_params(target.extra_params)
+    limiter = _LIMITERS.get(target.id)
     if limiter is None or limiter.policy != policy:
         limiter = ModelRateLimiter(policy)
-        _LIMITERS[model_setting.id] = limiter
+        _LIMITERS[target.id] = limiter
     return limiter

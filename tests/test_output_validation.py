@@ -22,7 +22,6 @@ def _setting():
 
 def _provider(create):
     provider = OpenAICompatibleProvider()
-    provider._resolve_candidates = lambda requested_model: [_setting()]
     provider._build_client = lambda setting: (
         SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))),
         setting.model_name,
@@ -34,6 +33,7 @@ def _complete(provider, response_schema=None):
     return asyncio.run(
         provider.complete(
             LLMRequest(model="prod-chat", messages=[{"role": "user", "content": "hi"}]),
+            _setting(),
             ModelConfig(supports_structured_output=True),
             5,
             response_schema,
@@ -107,8 +107,7 @@ def test_valid_schema_output_passes(client):
         "required": ["answer"],
         "additionalProperties": False,
     }
-    model_name, content, usage = _complete(_provider(create), response_schema=schema)
+    content, usage = _complete(_provider(create), response_schema=schema)
 
-    assert model_name == "mock-model"
     assert content == '{"answer": "ok"}'
     assert (usage.input_tokens, usage.output_tokens) == (2, 1)

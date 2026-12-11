@@ -7,7 +7,7 @@
 | 能力 | 说明 |
 |------|------|
 | 统一对话入口 | `POST /chat/v1/llm` 一次返回完整结果，`stream=true` 时自动切换为 SSE 流式 |
-| 供应商适配 | 适配器注册表按 `provider` 取实现，当前统一由 `OpenAICompatibleProvider` 承接 |
+| 供应商适配 | 适配器注册表按 `provider` 取实现，OpenAI 兼容与 Azure OpenAI 分别由独立适配器承接 |
 | 动态路由 | 按请求 `model` 匹配 `model_group` 或 `model_name`，无匹配时回退全局主备模型 |
 | 主备模型切换 | 单模型 3 次指数退避重试（0.5s / 1s / 2s）后切换备用模型，可重试判定见 `app/core/retry.py` |
 | 提示词模板 | 模板存于 PostgreSQL，Jinja2 渲染；提供可视化管理页面与 JSON API，按 `name + version` 调用 |
@@ -47,6 +47,7 @@ ai-chat-api/
 │   │   ├── request.py              # LLMRequest（字段白名单校验）
 │   │   ├── response.py             # LLMResponse
 │   │   ├── model_config.py         # ModelConfig：模型能力声明
+│   │   ├── model_target.py         # ModelTarget：传输层模型与鉴权快照
 │   │   ├── model_setting.py        # 模型配置出入参
 │   │   ├── prompt.py               # 提示词模板出入参
 │   │   ├── health.py               # HealthResponse
@@ -57,8 +58,10 @@ ai-chat-api/
 │   │   └── models.py               # SQLAlchemy 模型定义
 │   ├── providers/
 │   │   ├── __init__.py             # 适配器注册表：按 provider 名称取实现
-│   │   ├── protocol.py             # Provider 协议
-│   │   └── openai_compatible.py    # OpenAI 兼容实现 + 动态路由 + 重试 + 限流
+│   │   ├── protocol.py             # Provider / ResponsesCapable 协议
+│   │   ├── gateway.py              # 编排层：动态路由 + 重试 + 限流 + 审计
+│   │   ├── openai_compatible.py    # OpenAI 兼容协议传输适配器
+│   │   └── azure_openai.py         # Azure OpenAI 鉴权适配器
 │   ├── routers/
 │   │   ├── chat.py                 # 对话与 SSE 流式对话
 │   │   ├── health.py               # 健康检查
@@ -279,6 +282,17 @@ data: [DONE]
 {"tpm": 200000, "tps": 10, "max_concurrency": 5}
 ```
 
+其它可选字段：
+
+| 字段 | 说明 |
+|------|------|
+| `supports_structured_output` | 覆盖该模型是否支持结构化输出，默认继承请求级配置 |
+| `structured_output_mode` | 结构化输出模式：`json_schema` 或 `json_object` |
+| `default_headers` | 附加到上游请求的自定义请求头（适配第三方网关鉴权） |
+| `api_version` | Azure OpenAI 必填的 API 版本 |
+
+`provider` 必须是已注册的适配器名称（忽略大小写与首尾空格），未注册会在创建/更新模型配置时直接返回 400。
+
 ### 提示词模板管理
 
 管理页面：
@@ -360,14 +374,27 @@ JSON API：
 
 ### 动态路由与重试
 
-`OpenAICompatibleProvider` 先按请求 `model` 解析候选链路（`model_group` 优先，其次 `model_name`，无匹配回退全局主备），再逐个模型尝试：
+`LLMGateway` 按请求 `model` 解析候选链路（`model_group` 优先，其次 `model_name`，无匹配时回退全局主备并记录 `model_not_matched_fallback` 告警），再按每个候选的 `provider` 从注册表选择适配器，逐个模型尝试：
 
 - 单模型最多 3 次，可重试错误按 0.5s / 1s / 2s 指数退避；耗尽后才切换下一个候选模型
 - 仅当 `is_retryable(exc)` 为真（连接失败、超时、限流、`TimeoutError`、`ConnectionError`）才重试
 - 认证类等不可重试错误直接抛出，避免掩盖配置问题
 - SDK 客户端固定 `max_retries=0`，防止 SDK 内部重试与网关重试叠加
 - 流式场景只在**首个 token 吐出之前**允许重试，已输出内容后断流不再重试，避免向客户端重复推送
+- 单个候选的适配器未注册或异常时跳过该候选，继续尝试后续模型
 - 全部候选都只被限流跳过（未发生真实调用）时返回 `429 RATE_LIMITED`；若发生过真实失败，则抛出最后一次的真实异常
+- 每个候选的结构化输出能力可由 `extra_params` 覆盖请求级配置；未声明支持却被要求输出 Schema 时返回 `400 STRUCTURED_OUTPUT_UNSUPPORTED`
+
+### 供应商适配器
+
+适配器只负责单次传输：鉴权、请求体翻译与响应结构校验都在适配器内完成，路由、限流、重试、审计由 `LLMGateway` 统一编排。
+
+| provider | 适配器 | 说明 |
+|----------|--------|------|
+| `openai` / `deepseek` / `openai-compatible` | `OpenAICompatibleProvider` | Bearer API Key + 自定义 `base_url` |
+| `azure-openai` | `AzureOpenAIProvider` | `base_url` 为 Azure 端点，`extra_params.api_version` 必填，使用 `api-key` 鉴权 |
+
+接入新协议时：实现 `Provider` 的非流式/流式方法（需要 Responses API 时再实现 `ResponsesCapable`），调用 `register_provider(name, adapter)` 注册即可，网关与路由层无需改动。
 
 ### Responses API 支持
 
