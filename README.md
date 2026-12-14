@@ -84,8 +84,7 @@ ai-chat-api/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
-├── .env.example
-└── readme.txt                      # 早期草稿，已被本文档取代
+└── .env.example
 ```
 
 ## 快速开始
@@ -175,6 +174,174 @@ pytest -q
 ```
 
 可通过 `BASE_URL`、`MODEL`、`PROMPT_NAME`、`PROMPT_VERSION` 环境变量指定目标服务与模型；对话类检查需要真实的供应商 API Key 配置。
+
+## curl 示例
+
+以下命令假定服务运行在 `http://127.0.0.1:8000`，先导出地址变量：
+
+```bash
+BASE=http://127.0.0.1:8000
+```
+
+### 健康检查
+
+```bash
+curl -sS "$BASE/health"          # 汇总状态：healthy / degraded
+curl -sS "$BASE/health/live"     # 存活探针
+curl -sS "$BASE/health/ready"    # 就绪探针：无可用模型时返回 not_ready
+```
+
+### 非流式对话
+
+```bash
+curl -sS -X POST "$BASE/chat/v1/llm" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Request-Id: demo-0001' \
+  -d '{
+    "model": "prod-chat",
+    "messages": [
+      {"role": "system", "content": "你是 Python 助手"},
+      {"role": "user", "content": "写一个快排"}
+    ],
+    "timeout_seconds": 30
+  }'
+```
+
+`X-Request-Id` 可选：不传时服务端生成，传入则原样沿用到响应头、响应体 `request_id` 与 `call_traces`；上限 64 字符，超出截断。`model` 必须是 `model_settings.model_group` 中已存在的组名，否则返回 404 `MODEL_NOT_FOUND`。
+
+### 流式对话（SSE）
+
+```bash
+curl -sSN -X POST "$BASE/chat/v1/llm/stream" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "prod-chat",
+    "messages": [{"role": "user", "content": "数到三"}]
+  }'
+```
+
+`-N` 关闭 curl 的输出缓冲，否则增量帧会被攒块后才打印。流到 `data: [DONE]` 才代表内容完整；若收到带 `terminal` 的错误帧则说明本次输出不完整。
+
+### 结构化输出
+
+```bash
+curl -sS -X POST "$BASE/chat/v1/llm" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "prod-chat",
+    "messages": [{"role": "user", "content": "返回 JSON：{\"answer\": \"ok\"}"}],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "agent_response",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {"answer": {"type": "string"}},
+          "required": ["answer"],
+          "additionalProperties": false
+        }
+      }
+    }
+  }'
+```
+
+响应中的 `content` 是原始 JSON 文本，`parsed` 是网关解析后的对象；只要求合法 JSON 时把 `response_format` 换成 `{"type": "json_object"}` 即可。
+
+### 带提示词模板的对话
+
+```bash
+curl -sS -X POST "$BASE/chat/v1/llm" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "prod-chat",
+    "messages": [{"role": "user", "content": "怎么退货"}],
+    "prompt": {
+      "name": "customer_support",
+      "version": "v1",
+      "variables": {"company": "Acme", "tone": "友好", "question": "怎么退货"}
+    }
+  }'
+```
+
+模板需先通过 `POST /api/prompts` 或管理页面创建并处于启用状态，否则返回 400 `unknown_prompt_template`。
+
+### 模型配置管理
+
+```bash
+# 新增：provider 须为已注册适配器（openai / deepseek / openai-compatible / azure-openai）
+curl -sS -X POST "$BASE/models/create" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model_group": "prod-chat",
+    "model_name": "deepseek-chat",
+    "provider": "deepseek",
+    "api_key": "sk-xxx",
+    "base_url": "https://api.deepseek.com/v1",
+    "is_primary": 1,
+    "weight": 100,
+    "extra_params": {"protocol": "chat", "tpm": 200000, "tps": 10, "max_concurrency": 5}
+  }'
+
+# 查询组内模型（Redis 缓存优先，响应不含 api_key）
+curl -sS "$BASE/models/query/prod-chat"
+
+# 局部更新（只传要改的字段）
+curl -sS -X PUT "$BASE/models/models/<model_id>" \
+  -H 'Content-Type: application/json' \
+  -d '{"weight": 50}'
+
+# 提升为组内主模型（原主模型自动降级）
+curl -sS -X POST "$BASE/models/models/<model_id>/promote"
+
+# 删除：成功返回 204 无响应体
+curl -sS -o /dev/null -w '%{http_code}\n' -X DELETE "$BASE/models/models/<model_id>"
+```
+
+### 提示词模板 API
+
+```bash
+# 新建（成功返回 201；name + version 重复返回 409）
+curl -sS -X POST "$BASE/api/prompts" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "customer_support",
+    "version": "v1",
+    "description": "客服话术模板",
+    "template": "你是 {{ company }} 的客服助手，请用 {{ tone }} 的语气回答：{{ question }}",
+    "is_active": true
+  }'
+
+# 列表（可按名称过滤）
+curl -sS "$BASE/api/prompts?name=customer_support"
+
+# 渲染预览：只返回渲染结果，不触达上游模型
+curl -sS -X POST "$BASE/api/prompts/render" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "customer_support",
+    "version": "v1",
+    "variables": {"company": "Acme", "tone": "友好", "question": "怎么退货"}
+  }'
+
+# 更新 / 删除（更新可改正文、描述与启停；name / version 不可改）
+curl -sS -X PUT "$BASE/api/prompts/<template_id>" \
+  -H 'Content-Type: application/json' \
+  -d '{"is_active": false}'
+curl -sS -o /dev/null -w '%{http_code}\n' -X DELETE "$BASE/api/prompts/<template_id>"
+```
+
+### 调用审计统计
+
+```bash
+# 最近 24 小时聚合
+curl -sS "$BASE/stats/traces?hours=24"
+
+# 按单次请求过滤：request_id 取自对话响应体或响应头 X-Request-Id
+curl -sS "$BASE/stats/traces?hours=1&request_id=<request_id>"
+```
+
+`hours` 取值范围 1~720；统计只聚合已落库的 `call_traces` 记录，审计表不可写时对话仍正常返回。
 
 ## API 说明
 
