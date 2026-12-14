@@ -5,6 +5,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -30,6 +31,8 @@ class ModelSetting(Base):
     is_primary = Column(Integer, default=0)                       # 1-主模型, 0-备用模型
     weight = Column(Integer, default=100)                         # 负载均衡权重
     extra_params = Column(JSON, default=dict)                     # 扩展参数（限流配额、超时等）
+    token_quota = Column(BigInteger, nullable=True)               # 周期内 Token 配额上限，NULL 表示不限额
+    quota_period = Column(String(16), nullable=False, default="daily")  # 配额周期: daily / monthly / total
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 

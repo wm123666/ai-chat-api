@@ -10,6 +10,7 @@
 | 供应商适配 | 适配器注册表按 `provider` 取实现，OpenAI 兼容与 Azure OpenAI 分别由独立适配器承接 |
 | 动态路由 | 按请求 `model` 匹配 `model_group`，无匹配时返回 404 `MODEL_NOT_FOUND` |
 | 主备模型切换 | 单模型 3 次指数退避重试（0.5s / 1s / 2s）后切换备用模型，可重试判定见 `app/core/retry.py` |
+| Token 配额 | 每个物理模型可配置周期内 Token 配额（`daily` / `monthly` / `total`），发起上游调用前按 `call_traces` 累计用量校验；超额候选被跳过，全部耗尽返回 429 `TOKEN_QUOTA_EXCEEDED` |
 | 提示词模板 | 模板存于 PostgreSQL，Jinja2 渲染；提供可视化管理页面与 JSON API，按 `name + version` 调用 |
 | 模型配置管理 | 模型组内主备切换、权重排序，读取链路带 Redis 缓存 |
 | 结构化输出 | 支持 `json_schema` 与 `json_object` 两种约束模式 |
@@ -280,6 +281,8 @@ curl -sS -X POST "$BASE/models/create" \
     "base_url": "https://api.deepseek.com/v1",
     "is_primary": 1,
     "weight": 100,
+    "token_quota": 5000000,
+    "quota_period": "daily",
     "extra_params": {"protocol": "chat", "tpm": 200000, "tps": 10, "max_concurrency": 5}
   }'
 
@@ -487,6 +490,15 @@ data: [DONE]
 
 配置变更会主动失效对应 `model_group` 的缓存。
 
+每个物理模型还可以配置周期内的 Token 配额（独立字段，不在 `extra_params` 里）：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `token_quota` | integer / null | 周期内 Token 配额上限（输入 + 输出），`null`（默认）表示不限额 |
+| `quota_period` | string | 配额统计周期：`daily` 当日（默认）/ `monthly` 当月 / `total` 累计不重置 |
+
+配额在**发起上游调用前**校验，用量取自 `call_traces.actual_model` 在统计窗口内的 `input_tokens + output_tokens` 汇总（含重试的每次尝试）。单个候选超额时被跳过，由组内备用模型接管；全部候选都超额时不发起任何上游请求，直接返回 429 `TOKEN_QUOTA_EXCEEDED`，并以同错误码、`attempts=0` 写入审计账本。
+
 `extra_params` 可配置单模型限流配额（三个维度都可省略，省略即不限制）：
 
 ```json
@@ -598,6 +610,15 @@ JSON API：
 
 配额获取是非阻塞的：任一维度触顶就跳过该模型，由候选链上的下一个模型顶上；全部候选都被限流时返回 `429 RATE_LIMITED`，并写入同错误码的审计记录。流式请求占用并发名额直到流结束（含客户端提前断开）。
 
+### Token 配额
+
+限流约束的是速率，配额约束的是周期内的总量，两者互补且各自独立：
+
+- 配置在 `model_settings.token_quota` / `quota_period`，按物理模型计量，统计窗口由周期决定；
+- 检查发生在路由层的请求入口（`app/routers/chat.py`），早于模板渲染与上游调用：先解析组内候选链，剔除已超额模型，再把剩余候选直接传给网关，避免网关重复解析；
+- 用量只累计审计账本中可见的 Token，因此审计落库失败的那次消耗不会被计入（查询失败按 0 处理并告警，不阻断调用），配额属于软约束；
+- 同一个 `model_name` 若出现在多个模型组，共用同一份用量统计。
+
 ### 动态路由与重试
 
 `LLMGateway` 按请求 `model`（即 `model_group`）解析组内候选链路（主模型优先、权重降序；组名不存在时返回 404 `MODEL_NOT_FOUND` 并落审计 `error_code=MODEL_NOT_FOUND`），再按每个候选的 `provider` 从注册表选择适配器，逐个模型尝试：
@@ -683,6 +704,7 @@ JSON API：
 | `CONTENT_FILTERED` | 422 | `输出被上游安全策略拦截（finish_reason=content_filter）` | 流式输出触发上游内容过滤 |
 | `RATE_LIMITED` | 429 | `上游模型限流，请稍后重试` | 上游返回 HTTP 429（单模型 3 次重试耗尽后） |
 | `RATE_LIMITED` | 429 | `所有候选模型均已触发限流，请稍后重试` | 全部候选被本地 TPM / TPS / 并发限流跳过 |
+| `TOKEN_QUOTA_EXCEEDED` | 429 | `模型组 {model} 的 Token 配额已用尽，请稍后重试或调整配额` | 候选模型的 `token_quota` 周期配额全部耗尽，未发起上游调用 |
 | `OPERATION_NOT_SUPPORTED` | 501 | `候选模型均不支持该调用方式` | 全部候选适配器未实现所选协议（如 Responses） |
 | `PROVIDER_NOT_SUPPORTED` | 501 | `未注册的供应商适配器：{provider}` | 候选 `provider` 未在适配器注册表登记 |
 | `UPSTREAM_TIMEOUT` | 504 | `上游模型调用超时` | 上游超时（`APITimeoutError` / `TimeoutError` / HTTP 408） |
@@ -714,3 +736,4 @@ JSON API：
 6. **列表接口不返回密钥**：`GET /models/query/{group}` 使用摘要模型，`api_key` 不会出现在响应与 Redis 缓存中。
 7. **限流为进程内计数**：限流窗口保存在各进程内存，多 worker 部署时互不可见；需要全局精确限流时，应把窗口计数迁移到 Redis。
 8. **未知用量记 NULL**：`call_traces` 的 Token 与成本列允许 `NULL`，表示上游未报告用量或无法核算成本；统计接口只累加已知值并用 `unknown_usage_calls` / `unknown_cost_calls` 提示缺失，不要把 `NULL` 当作 0 消耗。
+9. **Token 配额是软约束**：配额用量来自 `call_traces`，审计落库失败或上游未报告用量的调用不计入；单次请求可能小幅越界（与限流同理，准入时无法预知本次消耗）。需要严格硬限额时应在计费侧做二次校验。

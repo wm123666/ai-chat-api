@@ -78,6 +78,8 @@ def get_model_list(model_group: str, db: Session = Depends(get_db)):
             "is_primary": m.is_primary,
             "weight": m.weight,
             "extra_params": m.extra_params or {},
+            "token_quota": m.token_quota,
+            "quota_period": m.quota_period,
             "created_at": m.created_at.isoformat() if m.created_at else None,
         } for m in models
     ]

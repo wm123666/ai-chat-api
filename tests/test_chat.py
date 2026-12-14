@@ -10,7 +10,7 @@ class _FakeProvider:
     """替代真实供应商调用，避免测试触网。"""
 
     async def complete(
-        self, request, model_config, timeout_seconds, output, *, request_id=None
+        self, request, model_config, timeout_seconds, output, *, request_id=None, candidates=None
     ):
         return "fake-model", "你好", Usage(input_tokens=3, output_tokens=2)
 
@@ -100,7 +100,7 @@ def test_chat_accepts_json_schema_response_format(client, monkeypatch):
 
     class _Provider:
         async def complete(
-            self, request, model_config, timeout_seconds, output, *, request_id=None
+            self, request, model_config, timeout_seconds, output, *, request_id=None, candidates=None
         ):
             captured["output"] = output
             return "fake-model", '{"answer": "ok"}', Usage(input_tokens=1, output_tokens=1)
@@ -135,7 +135,7 @@ def test_chat_accepts_json_object_response_format(client, monkeypatch):
 
     class _Provider:
         async def complete(
-            self, request, model_config, timeout_seconds, output, *, request_id=None
+            self, request, model_config, timeout_seconds, output, *, request_id=None, candidates=None
         ):
             captured["output"] = output
             return "fake-model", '{"answer": "ok"}', Usage(input_tokens=1, output_tokens=1)

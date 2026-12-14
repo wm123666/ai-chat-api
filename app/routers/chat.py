@@ -6,15 +6,21 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from sqlalchemy import func
 from starlette.responses import StreamingResponse
 
+from app.config import get_settings
 from app.core.errors import GatewayError
 from app.models import LLMResponse
 from app.models.request import LLMRequest
 from app.models.model_config import ModelConfig
+from app.models.model_target import ModelTarget
+from app.orm.database import SessionLocal
+from app.orm.models import CallTraceRecord, ModelSetting
 from app.providers.gateway import LLMGateway
 from app.services.prompt_service import build_messages
 from app.services.trace_service import record_preprocessing_failure
@@ -86,6 +92,117 @@ def _prepare_messages(request_id: str, request: LLMRequest) -> None:
             request_id, request.model, request.prompt, "PREPROCESSING_FAILED"
         )
         raise
+
+
+# ---------------------------------------------------------------------- #
+# 模型级 Token 配额：配置在 model_settings.token_quota / quota_period，
+# 发起上游调用前按审计账本累计用量校验，耗尽即拒绝，避免超额消费。
+# ---------------------------------------------------------------------- #
+def _quota_limit(value: object) -> int | None:
+    """解析模型配额：None / 非正数 / 脏值都视为不限额。"""
+    if value is None:
+        return None
+    try:
+        quota = int(value)
+    except (TypeError, ValueError):
+        return None
+    return quota if quota > 0 else None
+
+
+def _quota_window_start(period: str | None, now: datetime) -> datetime | None:
+    """按配额周期计算统计窗口起点（UTC）；`total` 为累计配额，不设起点。"""
+    key = (period or "daily").strip().lower()
+    current = now.astimezone(timezone.utc)
+    if key == "monthly":
+        return current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if key == "total":
+        return None
+    # 未知周期一律按「当日」处理，避免配置笔误把配额变成永久限额
+    return current.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _used_tokens(model_name: str, since: datetime | None) -> int:
+    """统计该物理模型在窗口内已消耗的 Token（输入 + 输出，含重试尝试）。
+
+    审计落库是 best-effort，表不可用或查询失败时按 0 处理并告警，
+    避免配额检查反过来阻断主调用链路。
+    """
+    db = SessionLocal()
+    try:
+        query = db.query(
+            func.coalesce(
+                func.sum(
+                    func.coalesce(CallTraceRecord.input_tokens, 0)
+                    + func.coalesce(CallTraceRecord.output_tokens, 0)
+                ),
+                0,
+            )
+        ).filter(CallTraceRecord.actual_model == model_name)
+        if since is not None:
+            query = query.filter(CallTraceRecord.timestamp >= since)
+        return int(query.scalar() or 0)
+    except Exception:
+        logger.warning("token_quota_check_failed", model=model_name, exc_info=True)
+        return 0
+    finally:
+        db.close()
+
+
+def _candidate_settings(request: LLMRequest) -> list[ModelSetting]:
+    """按 `model_group` 解析组内候选链路；组不存在时返回空列表交由网关报 404。"""
+    return get_settings().resolve_candidates(request.model)
+
+
+def _resolve_quota_candidates(
+    request_id: str, request: LLMRequest
+) -> list[ModelTarget] | None:
+    """发起上游调用前的配额检查，返回仍有余量的候选链。
+
+    - 未配置 `token_quota` 的模型视为不限额，始终保留在候选链中；
+    - 当期用量已达配额的模型被剔除，由组内备用模型接管；
+    - 全部候选耗尽时不再发起任何上游调用，直接返回 429 并落审计账本；
+    - 模型组不存在时返回 None，交由网关按既有逻辑返回 404 `MODEL_NOT_FOUND`。
+    """
+    settings = _candidate_settings(request)
+    if not settings:
+        return None
+
+    now = datetime.now(timezone.utc)
+    available: list[ModelTarget] = []
+    exhausted: list[str] = []
+    for setting in settings:
+        quota = _quota_limit(setting.token_quota)
+        if quota is not None:
+            since = _quota_window_start(setting.quota_period, now)
+            used = _used_tokens(setting.model_name, since)
+            if used >= quota:
+                exhausted.append(f"{setting.model_name}({used}/{quota})")
+                continue
+        available.append(ModelTarget.from_setting(setting))
+
+    if available:
+        if exhausted:
+            # 部分候选超额：跳过它们继续服务，避免配额耗尽的模型仍被调用
+            logger.warning(
+                "chat.candidates_over_quota",
+                model=request.model,
+                skipped=exhausted,
+            )
+        return available
+
+    logger.warning(
+        "chat.token_quota_exceeded",
+        model=request.model,
+        exhausted=exhausted,
+    )
+    record_preprocessing_failure(
+        request_id, request.model, request.prompt, "TOKEN_QUOTA_EXCEEDED"
+    )
+    raise GatewayError(
+        "TOKEN_QUOTA_EXCEEDED",
+        f"模型组 {request.model} 的 Token 配额已用尽，请稍后重试或调整配额",
+        status_code=429,
+    )
 
 
 async def _sse_stream(
@@ -196,6 +313,9 @@ async def chat(request: LLMRequest, http_request: Request):
                 status_code=400,
             )
 
+        # 配额检查先于模板渲染与上游调用：超额时不再产生任何模型开销
+        candidates = _resolve_quota_candidates(request_id, request)
+
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文；
         # 模板缺失/变量不足等预处理失败同样落账，避免审计出现无记录请求
         _prepare_messages(request_id, request)
@@ -207,6 +327,7 @@ async def chat(request: LLMRequest, http_request: Request):
             request.timeout_seconds,
             request.structured_output(),
             request_id=request_id,
+            candidates=candidates,
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
         logger.info(
@@ -267,6 +388,9 @@ async def chat_stream(request: LLMRequest, http_request: Request):
                 status_code=400,
             )
 
+        # 配额检查先于模板渲染与推流：超额时在建立 SSE 连接前直接返回 429
+        candidates = _resolve_quota_candidates(request_id, request)
+
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文；
         # 模板缺失/变量不足等预处理失败同样落账，避免审计出现无记录请求
         _prepare_messages(request_id, request)
@@ -279,6 +403,7 @@ async def chat_stream(request: LLMRequest, http_request: Request):
                     request.timeout_seconds,
                     output,
                     request_id=request_id,
+                    candidates=candidates,
                 ),
                 request_id,
             ),

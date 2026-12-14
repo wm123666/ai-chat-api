@@ -170,8 +170,10 @@ class LLMGateway:
         operation: _NonStreamOp,
         supports: _Supports,
         request_id: str,
+        candidates: list[ModelTarget] | None = None,
     ) -> tuple[str, str, Usage]:
-        candidates = self._resolve_targets(request, request_id)
+        if candidates is None:
+            candidates = self._resolve_targets(request, request_id)
 
         total_attempt = 0
         last_exc: Exception | None = None
@@ -419,8 +421,13 @@ class LLMGateway:
         output: StructuredOutput | None,
         *,
         request_id: str | None = None,
+        candidates: list[ModelTarget] | None = None,
     ) -> tuple[str, str, Usage]:
-        """非流式调用；`request_id` 由 HTTP 入口传入，确保响应与审计账本同源。"""
+        """非流式调用；`request_id` 由 HTTP 入口传入，确保响应与审计账本同源。
+
+        `candidates` 允许入口层传入已预检过的候选链（如 Token 配额过滤后的结果），
+        为 None 时由网关按请求 `model` 自行解析。
+        """
         request_id = request_id or uuid.uuid4().hex
 
         async def operation(
@@ -441,6 +448,7 @@ class LLMGateway:
             operation,
             supports=self._supports_protocol,
             request_id=request_id,
+            candidates=candidates,
         )
 
     def stream(
@@ -451,8 +459,12 @@ class LLMGateway:
         output: StructuredOutput | None,
         *,
         request_id: str | None = None,
+        candidates: list[ModelTarget] | None = None,
     ) -> AsyncIterator[str]:
-        """流式调用；`request_id` 由 HTTP 入口传入，保证 SSE、审计与查询可关联。"""
+        """流式调用；`request_id` 由 HTTP 入口传入，保证 SSE、审计与查询可关联。
+
+        `candidates` 语义同 `complete`：传入预检后的候选链时不再自行解析。
+        """
         request_id = request_id or uuid.uuid4().hex
 
         def operation(
@@ -471,7 +483,8 @@ class LLMGateway:
 
         # 先同步解析候选链路：未知模型在开始推流前就能返回 404，
         # 避免流已建立后只能通过 SSE 错误帧告知客户端
-        candidates = self._resolve_targets(request, request_id)
+        if candidates is None:
+            candidates = self._resolve_targets(request, request_id)
         return self._run_stream(
             request,
             candidates,
