@@ -477,7 +477,8 @@ JSON API：
 | 连接 | DNS、连接失败、超时、连接中断 | `UPSTREAM_UNREACHABLE` / `UPSTREAM_TIMEOUT`，可重试 |
 | HTTP 状态码 | 429、5xx、408 等临时故障 | 触发指数退避重试 |
 | | 401 / 403 认证失败 | `AUTH_FAILED`，不重试，直接抛出 |
-| | 其它 4xx | `UPSTREAM_HTTP_ERROR`，不重试 |
+| | 400 / 413 / 415 / 422（请求侧问题，调用方可修正） | `UPSTREAM_HTTP_ERROR`，保留上游状态码，不重试 |
+| | 其它 4xx（如 404，多为网关配置问题） | `UPSTREAM_HTTP_ERROR`，折叠为 502，不重试 |
 | 响应结构 | 非流式缺少 `choices` / `message.content`；流式事件缺少 `type`、未收到 `response.completed` 或没有任何增量 | `INVALID_UPSTREAM_RESPONSE` |
 | 输出内容 | `response_format.type=json_schema` 时，输出必须是合法 JSON 且通过 JSON Schema 校验 | `INVALID_JSON_OUTPUT` / `SCHEMA_VALIDATION_FAILED` |
 
@@ -496,6 +497,43 @@ JSON API：
 ```
 
 错误响应同样携带 `request_id`，与响应头 `X-Request-Id`、审计账本中的记录一致；预处理失败也会以该 ID 落账。
+
+#### GatewayError 错误码与消息全集
+
+下表覆盖当前所有 `GatewayError` 抛出点（`{...}` 为动态片段）；调用方应以 `error` 做分支判断，`message` 仅作展示。
+
+| 错误码 | HTTP 状态 | message | 触发场景 |
+|--------|-----------|---------|----------|
+| `stream_not_supported` | 400 | `该接口不支持流式返回，请改用 POST /chat/v1/llm/stream 接口` | `POST /chat/v1/llm` 携带 `stream=true` |
+| `structured_output_not_supported` | 400 | `流式接口不支持结构化输出（response_format），请改用 POST /chat/v1/llm 接口` | 流式接口携带 `response_format` |
+| `unknown_prompt_template` | 400 | `Prompt 模板不存在或已停用` | 对话请求引用的模板不存在或已停用 |
+| `invalid_prompt_template` | 400 | `模板语法错误：{detail}（第 {line} 行）` | Jinja2 模板语法非法 |
+| `missing_prompt_variable` | 400 | `缺少 Prompt 变量：{detail}` | 模板变量缺失（`StrictUndefined`） |
+| `STRUCTURED_OUTPUT_UNSUPPORTED` | 400 | `当前模型未声明支持结构化输出` | 要求结构化输出但候选模型未声明该能力 |
+| `UPSTREAM_HTTP_ERROR` | 400 / 413 / 415 / 422 | `上游模型拒绝了本次请求（HTTP {status}），请检查请求参数` | 上游判定请求本身非法，调用方可自行修正 |
+| `MODEL_NOT_FOUND` | 404 | `模型组 {model} 不存在，请检查 model 参数` | `request.model` 在 `model_settings.model_group` 中无匹配 |
+| `PROMPT_NOT_FOUND` | 404 | `Prompt 模板不存在` | 页面 / API 按 ID 读取不存在的模板 |
+| `CONTENT_FILTERED` | 422 | `输出被上游安全策略拦截（finish_reason=content_filter）` | 流式输出触发上游内容过滤 |
+| `RATE_LIMITED` | 429 | `上游模型限流，请稍后重试` | 上游返回 HTTP 429（单模型 3 次重试耗尽后） |
+| `RATE_LIMITED` | 429 | `所有候选模型均已触发限流，请稍后重试` | 全部候选被本地 TPM / TPS / 并发限流跳过 |
+| `OPERATION_NOT_SUPPORTED` | 501 | `候选模型均不支持该调用方式` | 全部候选适配器未实现所选协议（如 Responses） |
+| `PROVIDER_NOT_SUPPORTED` | 501 | `未注册的供应商适配器：{provider}` | 候选 `provider` 未在适配器注册表登记 |
+| `UPSTREAM_TIMEOUT` | 504 | `上游模型调用超时` | 上游超时（`APITimeoutError` / `TimeoutError` / HTTP 408） |
+| `UPSTREAM_UNREACHABLE` | 502 | `无法连接上游模型服务` | DNS 失败、连接被拒或连接中断（`APIConnectionError`） |
+| `AUTH_FAILED` | 502 | `上游模型认证失败，请检查 API Key` | 上游返回 401 / 403，不重试 |
+| `UPSTREAM_5XX` | 502 | `上游模型服务异常` | 上游返回 5xx |
+| `UPSTREAM_HTTP_ERROR` | 502 | `上游模型返回 HTTP {status}` | 其它不可重试的 4xx（如 404，多为网关配置问题） |
+| `PROVIDER_NOT_CONFIGURED` | 502 | `Azure OpenAI 需要 base_url 与 extra_params.api_version` | Azure 适配器缺少 `base_url` / `api_version` |
+| `INVALID_UPSTREAM_RESPONSE` | 502 | `上游响应缺少 choices` / `上游响应缺少 message.content` / `上游 Responses 响应缺少输出文本` / `上游流式事件缺少 type 字段` / `上游流式响应缺少终态事件（response.completed / response.incomplete），可能被中断` / `上游流式响应未返回任何内容` | 非流式、Responses 或流式响应结构校验失败 |
+| `INVALID_JSON_OUTPUT` | 502 | `模型输出不是合法 JSON：{detail}` | `json_schema` 模式下输出无法解析为 JSON |
+| `SCHEMA_VALIDATION_FAILED` | 502 | `模型输出不符合指定 JSON Schema：{detail}` | 输出 JSON 未通过调用方给出的 Schema |
+| `OUTPUT_TRUNCATED` | 502 | `输出达到长度上限被截断（finish_reason=length）` | 流式 `finish_reason=length`（Responses 的 `max_output_tokens` 归一化为 `length`） |
+| `UPSTREAM_STREAM_FAILED` | 502 | `上游流式响应以失败状态结束` | `finish_reason=failed`（含 Responses `response.failed` / `error` 事件） |
+| `UNSUPPORTED_FINISH_REASON` | 502 | `上游返回工具调用，当前接口不支持（finish_reason=tool_calls）` / `上游返回函数调用，当前接口不支持（finish_reason=function_call）` | 上游以工具 / 函数调用结束 |
+| `INCOMPLETE_STREAM` | 502 | `上游流式响应未正常结束（finish_reason={finish_reason}）` | 未识别的 `finish_reason` |
+
+未归类到上述映射的程序异常由全局处理器返回 `500 INTERNAL_ERROR`（`{"error": "INTERNAL_ERROR", "message": "服务器内部错误，请稍后重试"}`），不经过 `GatewayError`。流式接口一旦开始推流，HTTP 状态码固定为 200，上述错误码通过 SSE 终态帧（`error` / `message` / `terminal` / `finish_reason` / `request_id`）下发。
+
 
 ## 注意事项
 

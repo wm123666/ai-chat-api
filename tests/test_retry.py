@@ -176,6 +176,41 @@ def test_auth_failure_is_not_retried(client):
     assert adapter.calls == ["primary-model"]
 
 
+def test_caller_fixable_4xx_keeps_status_code(client):
+    """上游把请求判为非法时保留 4xx，调用方能从状态码判断需自行修正。"""
+    from app.core.errors import GatewayError
+
+    primary = _setting("primary-model")
+
+    async def behavior(model_name: str, attempt: int) -> str:
+        raise _FakeStatusError(400)
+
+    adapter = _FakeAdapter(behavior)
+    with pytest.raises(GatewayError) as exc_info:
+        _run(_gateway([primary], adapter))
+
+    assert exc_info.value.code == "UPSTREAM_HTTP_ERROR"
+    assert exc_info.value.status_code == 400
+    assert adapter.calls == ["primary-model"]
+
+
+def test_non_caller_fixable_4xx_still_maps_to_bad_gateway(client):
+    """网关侧原因（如上游 404）仍折叠为 502，避免误导调用方改请求。"""
+    from app.core.errors import GatewayError
+
+    primary = _setting("primary-model")
+
+    async def behavior(model_name: str, attempt: int) -> str:
+        raise _FakeStatusError(404)
+
+    adapter = _FakeAdapter(behavior)
+    with pytest.raises(GatewayError) as exc_info:
+        _run(_gateway([primary], adapter))
+
+    assert exc_info.value.code == "UPSTREAM_HTTP_ERROR"
+    assert exc_info.value.status_code == 502
+
+
 def test_unregistered_provider_skips_to_next_candidate(client):
     """单个候选的 provider 未注册时，不应中断整条候选链。"""
     from app.providers import get_provider

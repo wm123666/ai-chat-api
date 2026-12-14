@@ -11,6 +11,10 @@ MAX_ATTEMPTS_PER_MODEL = 3
 BACKOFF_BASE_SECONDS = 0.5
 # 除 5xx 外，这些 HTTP 状态码同样代表可以重试的临时故障
 RETRYABLE_STATUS_CODES = {408, 409, 425, 429}
+# 上游判定「请求本身有问题」的 4xx：问题在调用方输入侧，可自行修正后重试，
+# 因此保留原始状态码而不是一律折叠成 502；401/403 属于网关密钥配置问题，
+# 429 已单独归入限流，均不在此列。
+CALLER_FIXABLE_STATUS_CODES = {400, 413, 415, 422}
 
 
 def is_retryable(exc: Exception) -> bool:
@@ -79,5 +83,12 @@ def to_gateway_error(exc: Exception) -> GatewayError | None:
             return GatewayError("UPSTREAM_TIMEOUT", "上游模型调用超时", 504)
         if status >= 500:
             return GatewayError("UPSTREAM_5XX", "上游模型服务异常", 502)
+        if status in CALLER_FIXABLE_STATUS_CODES:
+            # 请求侧错误（参数非法、请求体过大等）：保留上游状态码，调用方可直接修正
+            return GatewayError(
+                "UPSTREAM_HTTP_ERROR",
+                f"上游模型拒绝了本次请求（HTTP {status}），请检查请求参数",
+                status,
+            )
         return GatewayError("UPSTREAM_HTTP_ERROR", f"上游模型返回 HTTP {status}", 502)
     return None
