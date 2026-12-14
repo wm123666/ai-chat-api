@@ -2,6 +2,9 @@ import asyncio
 import uuid
 from types import SimpleNamespace
 
+import pytest
+
+from app.core.errors import GatewayError
 from app.models.model_config import ModelConfig
 from app.models.request import LLMRequest, StructuredOutput
 from app.providers.openai_compatible import OpenAICompatibleProvider
@@ -147,3 +150,88 @@ def test_complete_responses_maps_structured_output_to_text_format(client):
             "schema": {"type": "object"},
         }
     }
+
+
+def _collect_stream_responses(create) -> tuple[list[str], StreamSink]:
+    sink = StreamSink()
+
+    async def collect():
+        return [
+            piece
+            async for piece in _provider(create).stream_responses(
+                _request(),
+                _setting(),
+                ModelConfig(supports_structured_output=True),
+                5,
+                None,
+                sink,
+            )
+        ]
+
+    return asyncio.run(collect()), sink
+
+
+def test_stream_responses_incomplete_maps_max_output_tokens_to_length():
+    """response.incomplete 应映射为 length，交由网关判定为截断终态。"""
+
+    class FakeEventStream:
+        def __aiter__(self):
+            async def generator():
+                yield SimpleNamespace(type="response.output_text.delta", delta="半")
+                yield SimpleNamespace(
+                    type="response.incomplete",
+                    response=SimpleNamespace(
+                        usage=SimpleNamespace(input_tokens=5, output_tokens=3),
+                        incomplete_details=SimpleNamespace(reason="max_output_tokens"),
+                    ),
+                )
+
+            return generator()
+
+    async def create(**kwargs):
+        return FakeEventStream()
+
+    chunks, sink = _collect_stream_responses(create)
+
+    assert chunks == ["半"]
+    assert sink.finish_reason == "length"
+    assert (sink.usage.input_tokens, sink.usage.output_tokens) == (5, 3)
+
+
+def test_stream_responses_completed_records_stop():
+    class FakeEventStream:
+        def __aiter__(self):
+            async def generator():
+                yield SimpleNamespace(type="response.output_text.delta", delta="ok")
+                yield SimpleNamespace(
+                    type="response.completed",
+                    response=SimpleNamespace(usage=None),
+                )
+
+            return generator()
+
+    async def create(**kwargs):
+        return FakeEventStream()
+
+    _, sink = _collect_stream_responses(create)
+
+    assert sink.finish_reason == "stop"
+
+
+def test_stream_responses_missing_terminal_event_is_invalid():
+    """缺少终态事件说明流被中断，仍按无效响应处理。"""
+
+    class FakeEventStream:
+        def __aiter__(self):
+            async def generator():
+                yield SimpleNamespace(type="response.output_text.delta", delta="半")
+
+            return generator()
+
+    async def create(**kwargs):
+        return FakeEventStream()
+
+    with pytest.raises(GatewayError) as exc_info:
+        _collect_stream_responses(create)
+
+    assert exc_info.value.code == "INVALID_UPSTREAM_RESPONSE"

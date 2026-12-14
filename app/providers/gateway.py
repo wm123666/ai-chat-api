@@ -45,6 +45,44 @@ _StreamOp = Callable[[Provider, ModelTarget, ModelConfig, StreamSink], AsyncIter
 # 候选适配器能力判定：(adapter, 该候选生效的能力/协议配置) -> 是否可用
 _Supports = Callable[[Provider, ModelConfig], bool]
 
+# 非正常 finish_reason -> (错误码, 对调用方的说明, HTTP 状态)。
+# stop / None 代表上游正常结束；其余结束原因都意味着内容不完整或不可用。
+_FINISH_REASON_ERRORS: dict[str, tuple[str, str, int]] = {
+    "length": ("OUTPUT_TRUNCATED", "输出达到长度上限被截断（finish_reason=length）", 502),
+    "content_filter": (
+        "CONTENT_FILTERED",
+        "输出被上游安全策略拦截（finish_reason=content_filter）",
+        422,
+    ),
+    "failed": ("UPSTREAM_STREAM_FAILED", "上游流式响应以失败状态结束", 502),
+    "tool_calls": (
+        "UNSUPPORTED_FINISH_REASON",
+        "上游返回工具调用，当前接口不支持（finish_reason=tool_calls）",
+        502,
+    ),
+    "function_call": (
+        "UNSUPPORTED_FINISH_REASON",
+        "上游返回函数调用，当前接口不支持（finish_reason=function_call）",
+        502,
+    ),
+}
+
+
+def _finish_reason_error(finish_reason: str | None) -> GatewayError | None:
+    """按上游结束原因判定终态：None/stop 视为成功，其余归一化为终态错误。"""
+    if finish_reason is None or finish_reason == "stop":
+        return None
+    if finish_reason in _FINISH_REASON_ERRORS:
+        code, message, status_code = _FINISH_REASON_ERRORS[finish_reason]
+        return GatewayError(code, message, status_code, finish_reason=finish_reason)
+    # 未识别的结束原因：无法确认内容完整，按未完整结束处理
+    return GatewayError(
+        "INCOMPLETE_STREAM",
+        f"上游流式响应未正常结束（finish_reason={finish_reason}）",
+        502,
+        finish_reason=finish_reason,
+    )
+
 
 class LLMGateway:
     """模型调用的统一入口：动态路由 + 韧性治理 + 可观测性编排。"""
@@ -312,6 +350,22 @@ class LLMGateway:
                 finally:
                     # 流结束时（含客户端提前断开）归还并发，按已收集用量登记 TPM
                     limiter.release(sink.usage.input_tokens + sink.usage.output_tokens)
+                finish_error = _finish_reason_error(sink.finish_reason)
+                if finish_error is not None:
+                    # 上游事件已正常发完，但结束原因表明内容不完整/不可用，
+                    # 不能当作成功：记录失败审计并按对应终态错误返回
+                    self._trace(
+                        request_id,
+                        request,
+                        attempt=total_attempt,
+                        status="failed",
+                        actual_model=target.model_name,
+                        usage=sink.usage,
+                        started=started,
+                        error_code=finish_error.code,
+                        first_token_ms=first_token_ms,
+                    )
+                    raise finish_error
                 if not yielded_any:
                     # 流正常结束却没有任何增量内容，视为上游响应结构异常
                     self._trace(

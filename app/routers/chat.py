@@ -1,12 +1,14 @@
 # app/routers/chat.py
 """聊天相关路由"""
-from collections.abc import AsyncIterator
-
-from fastapi import APIRouter, HTTPException
+import asyncio
 import json
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from typing import Any
 
+from fastapi import APIRouter, HTTPException
 from starlette.responses import StreamingResponse
 
 from app.core.errors import GatewayError
@@ -33,17 +35,105 @@ SSE_HEADERS = {
     "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
 }
 
+# 成功终态帧：客户端收到它才代表本次流式响应完整结束
+SSE_DONE_FRAME = "data: [DONE]\n\n"
+
+# 终态错误帧的 error 码：截断沿用上游原始错误码，未知异常使用固定码
+UNKNOWN_ERROR_CODE = "stream_unknown_error"
+
+# 由 finish_reason 归因的终态错误码 -> SSE 终态：
+# - 上游明确失败/拦截（content_filter、failed、不支持的结束原因）归为 failed；
+# - 内容被长度上限截断或未正常结束归为 truncated。
+_FAILED_ERROR_CODES = {
+    "CONTENT_FILTERED",
+    "UPSTREAM_STREAM_FAILED",
+    "UNSUPPORTED_FINISH_REASON",
+}
+_TRUNCATED_ERROR_CODES = {"OUTPUT_TRUNCATED", "INCOMPLETE_STREAM"}
+
+
+def _terminal_state(exc: GatewayError, emitted: bool) -> str:
+    """结合 finish_reason 归因的错误码与已输出状态，判定本次流的终态。"""
+    if exc.code in _FAILED_ERROR_CODES:
+        return "failed"
+    if exc.code in _TRUNCATED_ERROR_CODES:
+        return "truncated"
+    # 非 finish_reason 归因的断流：已输出内容即视为截断，否则为失败
+    return "truncated" if emitted else "failed"
+
+
+def _sse_frame(payload: dict[str, Any]) -> str:
+    """把结构化数据编码成标准 SSE 帧：`data: JSON` + 空行。"""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
 
 async def _sse_stream(source: AsyncIterator[str]) -> AsyncIterator[str]:
-    """把供应商增量文本包装成标准 SSE 帧：data: {"token": ...}，末尾 data: [DONE]。"""
+    """把供应商增量文本包装成标准 SSE 帧，并为每种终态给出确定的收尾。
+
+    终态约定（客户端以「是否收到 [DONE]」判断响应是否完整）：
+
+    - 成功：上游正常迭代结束且 finish_reason 为 stop，以 `data: [DONE]` 收尾；
+    - 失败：首个 token 之前就出错，或上游以 content_filter / failed 等非正常
+      finish_reason 结束；错误帧 `terminal=failed`，附带原始错误码与 finish_reason；
+    - 截断：已输出部分 token 后上游断流，或 finish_reason 为 length 等内容不完整，
+      错误帧 `terminal=truncated`，客户端应丢弃或标记已收到的内容；
+    - 未知：未归类的异常，错误帧 `terminal=unknown`，并记录异常堆栈；
+    - 客户端主动断开（CancelledError / GeneratorExit）不是服务端终态：
+      连接已不可写，只记录日志并关闭上游迭代器，避免限流名额泄漏。
+
+    异常终态不输出 `[DONE]`，避免客户端把残缺内容误判为完整响应。
+    """
+    emitted = False
     try:
-        async for token in source:
-            yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
-        yield "data: [DONE]\n\n"
+        # aclosing 保证客户端断开或写入失败时立即关闭上游迭代器，
+        # 触发网关的 finally 归还并发名额，而不是等待 GC 回收。
+        async with aclosing(source) as stream:
+            async for token in stream:
+                # 先置位再推送：yield 会让出控制权，此期间可能被取消
+                emitted = True
+                yield _sse_frame({"token": token})
+    except (asyncio.CancelledError, GeneratorExit):
+        # 客户端断开/服务关闭：连接已无法写入，不再尝试发送终态帧
+        logger.info("chat_stream.client_disconnected", emitted=emitted)
+        raise
     except GatewayError as exc:
-        # 流已开始后无法再改 HTTP 状态码，用错误帧告知客户端
-        payload = json.dumps({"error": exc.code, "message": exc.message}, ensure_ascii=False)
-        yield f"data: {payload}\n\n"
+        terminal = _terminal_state(exc, emitted)
+        payload: dict[str, Any] = {
+            "error": exc.code,
+            "message": exc.message,
+            "terminal": terminal,
+        }
+        # finish_reason 归因的终态把原始结束原因透传给客户端
+        if exc.finish_reason is not None:
+            payload["finish_reason"] = exc.finish_reason
+        logger.warning(
+            f"chat_stream.{terminal}",
+            error_code=exc.code,
+            finish_reason=exc.finish_reason,
+            message=exc.message,
+        )
+        yield _sse_frame(payload)
+        return
+    except Exception as exc:
+        # 未归类的异常：兜底成 utf-8 可解析的终态帧，避免连接被硬切断
+        logger.error(
+            "chat_stream.unknown_error",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            emitted=emitted,
+            exc_info=True,
+        )
+        yield _sse_frame(
+            {
+                "error": UNKNOWN_ERROR_CODE,
+                "message": "流式响应发生未知异常"
+                + ("，已输出的内容不完整" if emitted else ""),
+                "terminal": "unknown",
+            }
+        )
+        return
+    # 成功终态：放在 try 之外，避免客户端收到 [DONE] 后关闭连接被误记为断开
+    yield SSE_DONE_FRAME
 
 
 @router.post("/v1/llm", response_model=LLMResponse)
@@ -110,7 +200,17 @@ async def chat_stream(request: LLMRequest):
     流式聊天接口——通过 SSE 逐 Token 推送
     响应格式: Server - Sent Events
     每条事件格式: data: {"token": "Hello"}\\n\\n
-    最终事件: data: [DONE]\\n\\n
+
+    终态约定：
+    - 完整结束: data: [DONE]\\n\\n
+    - 未输出任何内容即失败，或上游以 content_filter / failed 结束:
+      data: {"error": "原始错误码", "message": "...", "terminal": "failed", "finish_reason": "..."}
+    - 已输出部分内容后断流，或 finish_reason 为 length:
+      data: {"error": "原始错误码", "message": "...", "terminal": "truncated", "finish_reason": "length"}
+    - 未归类的异常:
+      data: {"error": "stream_unknown_error", "message": "...", "terminal": "unknown"}
+    异常终态不会输出 [DONE]，客户端据此判断内容是否完整；
+    客户端主动断开时连接已关闭，不再发送终态帧。
 
     与 /chat/v1/llm 共用同一套网关能力，底层协议同样由网关内部决定。
     """

@@ -158,6 +158,55 @@ def test_stream_uses_unified_request_builder():
     assert seen["messages"] == [{"role": "user", "content": "hi"}]
 
 
+def test_stream_records_finish_reason():
+    """流式块中的 finish_reason 应写入 sink，供网关判定终态。"""
+
+    class FakeCompletions:
+        async def create(self, **kwargs):
+            async def generator():
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content="你"), finish_reason=None
+                        )
+                    ],
+                    usage=None,
+                )
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content=None), finish_reason="length"
+                        )
+                    ],
+                    usage=None,
+                )
+
+            return generator()
+
+    provider = OpenAICompatibleProvider()
+    provider._build_client = lambda target: (
+        SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
+        target.model_name,
+    )
+    sink = StreamSink()
+
+    async def collect():
+        return [
+            piece
+            async for piece in provider.stream(
+                _request(),
+                _target(),
+                ModelConfig(supports_structured_output=True),
+                5,
+                None,
+                sink,
+            )
+        ]
+
+    assert asyncio.run(collect()) == ["你"]
+    assert sink.finish_reason == "length"
+
+
 def _recording_provider(response):
     """构造一个记录上游请求体的 provider，避免触网。"""
     seen: dict = {}

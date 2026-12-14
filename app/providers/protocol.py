@@ -25,10 +25,13 @@ class StreamSink:
 
     适配器在流结束前把最终用量写入 `sink.usage`，编排层据此归还并发、登记 TPM
     并写入审计；首 Token 延迟由编排层在收到首块时统一度量。
+    `finish_reason` 记录上游的结束原因（stop / length / content_filter 等），
+    适配器在收到终态时写入，网关据此区分成功、截断与失败终态。
     """
 
     def __init__(self) -> None:
         self.usage = Usage(input_tokens=0, output_tokens=0)
+        self.finish_reason: str | None = None
 
 
 @runtime_checkable

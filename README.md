@@ -227,8 +227,13 @@ data: [DONE]
 ```
 
 - 每个 `data:` 行后跟空行，JSON 为 UTF-8 原文（`ensure_ascii=False`）；
-- 正常结束以 `data: [DONE]` 收尾；
-- 流内如果发生 `GatewayError`，会输出 `data: {"error": "...", "message": "..."}` 作为最后一帧，HTTP 状态码已固定为 200，客户端需按帧判断。
+- 正常结束以 `data: [DONE]` 收尾，客户端**只有收到 `[DONE]` 才代表内容完整**；
+- 异常中断不输出 `[DONE]`，而是输出一帧带 `terminal` 字段的终态错误，按上游 `finish_reason` 与断流时机区分：
+  - `failed`：首个 token 之前就失败；或上游以 `finish_reason=content_filter` / `failed` / 不支持的结束原因（如 `tool_calls`）收尾；
+  - `truncated`：已输出部分 token 后上游断流；或上游 `finish_reason=length`（达到长度上限导致内容不完整）；
+  - `unknown`：未归类的异常，`error` 固定为 `stream_unknown_error`，服务端记录异常堆栈；
+- 由 `finish_reason` 归因的终态会把原始值透传到 `finish_reason` 字段，终态错误帧示例：`data: {"error": "OUTPUT_TRUNCATED", "message": "输出达到长度上限被截断（finish_reason=length）", "terminal": "truncated", "finish_reason": "length"}`。HTTP 状态码已固定为 200，客户端需按帧判断；
+- 客户端主动断开时连接已关闭，不会收到终态帧；服务端仅记录日志并立即关闭上游迭代器，归还限流名额。
 
 ### 上游协议选择
 

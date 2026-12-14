@@ -196,3 +196,53 @@ def test_unknown_model_stream_rejected_before_streaming():
 
     assert exc_info.value.code == "MODEL_NOT_FOUND"
     assert exc_info.value.status_code == 404
+
+
+def test_finish_reason_mapping():
+    from app.providers.gateway import _finish_reason_error
+
+    assert _finish_reason_error(None) is None
+    assert _finish_reason_error("stop") is None
+
+    length = _finish_reason_error("length")
+    assert (length.code, length.finish_reason) == ("OUTPUT_TRUNCATED", "length")
+
+    filtered = _finish_reason_error("content_filter")
+    assert (filtered.code, filtered.finish_reason) == ("CONTENT_FILTERED", "content_filter")
+
+    unknown = _finish_reason_error("mystery")
+    assert (unknown.code, unknown.finish_reason) == ("INCOMPLETE_STREAM", "mystery")
+
+
+class _FinishReasonAdapter:
+    """产出内容后写入指定 finish_reason，模拟上游异常结束。"""
+
+    def __init__(self, finish_reason: str):
+        self.finish_reason = finish_reason
+
+    async def stream(self, request, target, model_config, timeout_seconds, output, sink):
+        yield "部分"
+        sink.finish_reason = self.finish_reason
+
+
+def test_gateway_stream_maps_finish_reason_to_terminal_error():
+    provider = f"finish-{uuid.uuid4().hex[:8]}"
+    register_provider(provider, _FinishReasonAdapter("length"))
+    setting = _setting("model-length", provider)
+
+    gateway = LLMGateway()
+    gateway._resolve_candidates = lambda requested_model: [setting]
+
+    async def collect():
+        return [
+            piece
+            async for piece in gateway.stream(
+                _request(), ModelConfig(supports_structured_output=True), 5, None
+            )
+        ]
+
+    with pytest.raises(GatewayError) as exc_info:
+        asyncio.run(collect())
+
+    assert exc_info.value.code == "OUTPUT_TRUNCATED"
+    assert exc_info.value.finish_reason == "length"

@@ -200,6 +200,13 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
             output_tokens=getattr(raw_usage, "output_tokens", 0) or 0,
         )
 
+    @staticmethod
+    def _map_incomplete_reason(reason: str | None) -> str:
+        """把 Responses 的 incomplete_details.reason 归一化为 Chat 风格的 finish_reason。"""
+        if reason in ("max_output_tokens", "max_tokens"):
+            return "length"
+        return reason or "incomplete"
+
     # ------------------------------------------------------------------ #
     # 传输接口实现
     # ------------------------------------------------------------------ #
@@ -244,6 +251,12 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
                 )
             choices = getattr(chunk, "choices", None) or []
             choice = choices[0] if choices else None
+            if choice is not None:
+                # 记录上游结束原因（stop / length / content_filter 等），
+                # 网关据此区分成功、截断与失败终态
+                finish_reason = getattr(choice, "finish_reason", None)
+                if finish_reason:
+                    sink.finish_reason = finish_reason
             content = getattr(getattr(choice, "delta", None), "content", None)
             if content:
                 yield content
@@ -288,7 +301,7 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
             ),
             stream=True,
         )
-        saw_completed = False
+        saw_terminal = False
         async for event in response:
             event_type = getattr(event, "type", "")
             if not event_type:
@@ -300,16 +313,30 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
                 if delta:
                     yield delta
             elif event_type == "response.completed":
-                # 流结束时最后一个事件携带完整用量
-                saw_completed = True
+                # 正常结束：终态事件携带完整用量与结束原因
+                saw_terminal = True
                 completed = getattr(event, "response", None)
                 sink.usage = self._extract_responses_usage(getattr(completed, "usage", None))
+                sink.finish_reason = "stop"
+            elif event_type == "response.incomplete":
+                # 输出未完整结束（如达到 max_output_tokens 或触发内容过滤）
+                saw_terminal = True
+                incomplete = getattr(event, "response", None)
+                sink.usage = self._extract_responses_usage(getattr(incomplete, "usage", None))
+                details = getattr(incomplete, "incomplete_details", None)
+                sink.finish_reason = self._map_incomplete_reason(
+                    getattr(details, "reason", None)
+                )
+            elif event_type in ("response.failed", "error"):
+                # 上游明确以失败状态结束，交由网关归一化为失败终态
+                saw_terminal = True
+                sink.finish_reason = "failed"
             else:
                 # 其它生命周期事件（created / in_progress 等）不属于异常
                 logger.debug("responses_event_ignored type=%s", event_type)
-        if not saw_completed:
+        if not saw_terminal:
             raise GatewayError(
                 "INVALID_UPSTREAM_RESPONSE",
-                "上游流式响应缺少 response.completed，可能被中断",
+                "上游流式响应缺少终态事件（response.completed / response.incomplete），可能被中断",
                 502,
             )
