@@ -12,11 +12,11 @@
 """
 from __future__ import annotations
 
-from typing import Any, AsyncIterator, Protocol, runtime_checkable
+from typing import AsyncIterator, Protocol, runtime_checkable
 
 from ..models.model_config import ModelConfig
 from ..models.model_target import ModelTarget
-from ..models.request import LLMRequest
+from ..models.request import LLMRequest, StructuredOutput
 from ..models.usage import Usage
 
 
@@ -41,7 +41,7 @@ class Provider(Protocol):
         target: ModelTarget,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
     ) -> tuple[str, Usage]:
         """单次非流式调用，返回 (content, usage)。模型名由 target 决定。"""
         ...
@@ -52,7 +52,7 @@ class Provider(Protocol):
         target: ModelTarget,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
         sink: StreamSink,
     ) -> AsyncIterator[str]:
         """流式调用，逐块产出增量文本；用量通过 sink 回传。"""
@@ -63,7 +63,9 @@ class Provider(Protocol):
 class ResponsesCapable(Protocol):
     """可选能力：支持 OpenAI Responses API 形态的适配器。
 
-    不实现该协议的适配器不会被 `/chat/v1/responses*` 选中，编排层会跳过该候选。
+    协议由网关按候选模型的 `extra_params.protocol` 决定（默认 Chat Completions）。
+    声明为 `responses` 但适配器未实现该协议时，编排层会跳过该候选，
+    对调用方而言仍是同一个入口与同一套输入输出。
     """
 
     async def complete_responses(
@@ -72,7 +74,7 @@ class ResponsesCapable(Protocol):
         target: ModelTarget,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
     ) -> tuple[str, Usage]:
         ...
 
@@ -82,7 +84,7 @@ class ResponsesCapable(Protocol):
         target: ModelTarget,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
         sink: StreamSink,
     ) -> AsyncIterator[str]:
         ...

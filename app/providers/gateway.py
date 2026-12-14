@@ -2,18 +2,20 @@
 
 把与具体供应商协议无关的横切逻辑收敛到一处：
 
-    request.model -> 候选链路解析 -> 按 provider 选适配器
+    request.model -> 候选链路解析 -> 按 provider 选适配器 -> 按模型配置选协议
                   -> 按模型限流 -> 指数退避重试 + 主备切换 -> 审计落库
 
 适配器（`Provider`）只做单次传输，编排对所有适配器一视同仁，
 因此接入新供应商只需实现传输协议并在注册表登记，无需改动本文件。
+OpenAI 的 Chat Completions / Responses 两种协议差异也收敛在本层：
+路由层只调用 `complete` / `stream`，协议由候选模型的 `extra_params.protocol` 决定。
 """
 from __future__ import annotations
 
 import logging
 import time
 import uuid
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import AsyncIterator, Awaitable, Callable
 
 from .. import config as _config
 from ..core.errors import GatewayError
@@ -27,7 +29,7 @@ from ..core.retry import (
 )
 from ..models.model_config import ModelConfig
 from ..models.model_target import ModelTarget
-from ..models.request import LLMRequest
+from ..models.request import LLMRequest, StructuredOutput
 from ..models.usage import Usage
 from ..orm.models import ModelSetting
 from ..services.trace_service import record_trace
@@ -40,6 +42,8 @@ logger = logging.getLogger("llm_gateway")
 _NonStreamOp = Callable[[Provider, ModelTarget, ModelConfig], Awaitable[tuple[str, Usage]]]
 # 流式操作签名：(adapter, target, model_config, sink) -> 异步文本迭代器
 _StreamOp = Callable[[Provider, ModelTarget, ModelConfig, StreamSink], AsyncIterator[str]]
+# 候选适配器能力判定：(adapter, 该候选生效的能力/协议配置) -> 是否可用
+_Supports = Callable[[Provider, ModelConfig], bool]
 
 
 class LLMGateway:
@@ -56,25 +60,18 @@ class LLMGateway:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _default_resolve_candidates(requested_model: str) -> list[ModelSetting]:
-        """先按 model_group / model_name 匹配，无匹配回退全局主备链路。"""
-        matched = _config.get_settings().resolve_candidates(requested_model)
-        if matched:
-            return matched
-        # 未命中任何配置时静默换模型会让调用方误判，至少留下可检索的告警
-        logger.warning("model_not_matched_fallback requested_model=%s", requested_model)
-        settings = _config.get_settings()
-        candidates: list[ModelSetting] = []
-        seen: set[str] = set()
-        for model_setting in (settings.get_primary_model, settings.get_backup_model):
-            if model_setting and model_setting.id not in seen:
-                seen.add(model_setting.id)
-                candidates.append(model_setting)
-        return candidates
+        """严格路由：按模型组名 model_group 匹配，无匹配返回空列表交由编排层报错。"""
+        return _config.get_settings().resolve_candidates(requested_model)
 
     @staticmethod
     def _default_get_adapter(target: ModelTarget) -> Provider:
         """按候选模型声明的 provider 选择传输适配器，屏蔽厂商协议差异。"""
         return get_provider(target.provider)
+
+    @staticmethod
+    def _supports_protocol(adapter: Provider, model_config: ModelConfig) -> bool:
+        """Chat Completions 所有适配器均可承载；Responses 需要适配器实现该协议。"""
+        return model_config.protocol == "chat" or isinstance(adapter, ResponsesCapable)
 
     # ------------------------------------------------------------------ #
     # 审计
@@ -108,6 +105,23 @@ class LLMGateway:
     def _record_rate_limited(self, request_id: str, request: LLMRequest) -> None:
         self._trace(request_id, request, attempt=0, status="failed", error_code="RATE_LIMITED")
 
+    def _resolve_targets(self, request: LLMRequest) -> list[ModelTarget]:
+        """解析候选链路；模型组不存在时在发起调用前直接拒绝。"""
+        candidates = [
+            ModelTarget.from_setting(setting)
+            for setting in self._resolve_candidates(request.model)
+        ]
+        if not candidates:
+            self._trace(
+                uuid.uuid4().hex, request, attempt=0, status="failed", error_code="MODEL_NOT_FOUND"
+            )
+            raise GatewayError(
+                "MODEL_NOT_FOUND",
+                f"模型组 {request.model} 不存在，请检查 model 参数",
+                status_code=404,
+            )
+        return candidates
+
     # ------------------------------------------------------------------ #
     # 非流式编排（Chat / Responses 共用）
     # ------------------------------------------------------------------ #
@@ -116,18 +130,10 @@ class LLMGateway:
         request: LLMRequest,
         model_config: ModelConfig,
         operation: _NonStreamOp,
-        supports: Callable[[Provider], bool],
+        supports: _Supports,
     ) -> tuple[str, str, Usage]:
-        candidates = [
-            ModelTarget.from_setting(setting)
-            for setting in self._resolve_candidates(request.model)
-        ]
+        candidates = self._resolve_targets(request)
         request_id = uuid.uuid4().hex
-        if not candidates:
-            self._trace(
-                request_id, request, attempt=0, status="failed", error_code="MODEL_NOT_CONFIGURED"
-            )
-            raise GatewayError("MODEL_NOT_CONFIGURED", "未配置主模型，无法完成调用")
 
         total_attempt = 0
         last_exc: Exception | None = None
@@ -150,11 +156,11 @@ class LLMGateway:
                     error_code=exc.code,
                 )
                 continue
-            if not supports(adapter):
-                # 当前候选模型的适配器不支持该调用方式，交由候选链上其它模型兜底
+            effective_config = ModelConfig.from_extra_params(target.extra_params, model_config)
+            if not supports(adapter, effective_config):
+                # 当前候选模型的适配器不支持其声明的协议，交由候选链上其它模型兜底
                 unsupported_skipped = True
                 continue
-            effective_config = ModelConfig.from_extra_params(target.extra_params, model_config)
             for model_attempt in range(1, MAX_ATTEMPTS_PER_MODEL + 1):
                 limiter = self._get_limiter(target)
                 if not limiter.try_acquire():
@@ -228,20 +234,12 @@ class LLMGateway:
     async def _run_stream(
         self,
         request: LLMRequest,
+        candidates: list[ModelTarget],
         model_config: ModelConfig,
         operation: _StreamOp,
-        supports: Callable[[Provider], bool],
+        supports: _Supports,
     ) -> AsyncIterator[str]:
-        candidates = [
-            ModelTarget.from_setting(setting)
-            for setting in self._resolve_candidates(request.model)
-        ]
         request_id = uuid.uuid4().hex
-        if not candidates:
-            self._trace(
-                request_id, request, attempt=0, status="failed", error_code="MODEL_NOT_CONFIGURED"
-            )
-            raise GatewayError("MODEL_NOT_CONFIGURED", "未配置主模型，无法完成调用")
 
         yielded_any = False
         total_attempt = 0
@@ -265,10 +263,11 @@ class LLMGateway:
                     error_code=exc.code,
                 )
                 continue
-            if not supports(adapter):
+            effective_config = ModelConfig.from_extra_params(target.extra_params, model_config)
+            if not supports(adapter, effective_config):
+                # 当前候选模型的适配器不支持其声明的协议，交由候选链上其它模型兜底
                 unsupported_skipped = True
                 continue
-            effective_config = ModelConfig.from_extra_params(target.extra_params, model_config)
             for model_attempt in range(1, MAX_ATTEMPTS_PER_MODEL + 1):
                 limiter = self._get_limiter(target)
                 if not limiter.try_acquire():
@@ -357,45 +356,29 @@ class LLMGateway:
         raise GatewayError("RATE_LIMITED", "所有候选模型均已触发限流，请稍后重试", 429)
 
     # ------------------------------------------------------------------ #
-    # 对外统一入口（与路由层解耦：只依赖 LLMRequest，不感知具体适配器）
+    # 对外统一入口（与路由层解耦：只依赖 LLMRequest，不感知具体适配器与协议）
     # ------------------------------------------------------------------ #
     async def complete(
         self,
         request: LLMRequest,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
     ) -> tuple[str, str, Usage]:
         async def operation(
             adapter: Provider, target: ModelTarget, config: ModelConfig
         ):
+            # 协议差异收敛在此：同一入口按候选的 protocol 选择 Chat / Responses 传输
+            if config.protocol == "responses":
+                return await adapter.complete_responses(  # type: ignore[attr-defined]
+                    request, target, config, timeout_seconds, output
+                )
             return await adapter.complete(
-                request, target, config, timeout_seconds, response_schema
+                request, target, config, timeout_seconds, output
             )
 
         return await self._run_non_stream(
-            request, model_config, operation, supports=lambda _: True
-        )
-
-    async def complete_responses(
-        self,
-        request: LLMRequest,
-        model_config: ModelConfig,
-        timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
-    ) -> tuple[str, str, Usage]:
-        async def operation(
-            adapter: Provider, target: ModelTarget, config: ModelConfig
-        ):
-            return await adapter.complete_responses(  # type: ignore[attr-defined]
-                request, target, config, timeout_seconds, response_schema
-            )
-
-        return await self._run_non_stream(
-            request,
-            model_config,
-            operation,
-            supports=lambda a: isinstance(a, ResponsesCapable),
+            request, model_config, operation, supports=self._supports_protocol
         )
 
     def stream(
@@ -403,7 +386,7 @@ class LLMGateway:
         request: LLMRequest,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
     ) -> AsyncIterator[str]:
         def operation(
             adapter: Provider,
@@ -411,34 +394,17 @@ class LLMGateway:
             config: ModelConfig,
             sink: StreamSink,
         ):
+            if config.protocol == "responses":
+                return adapter.stream_responses(  # type: ignore[attr-defined]
+                    request, target, config, timeout_seconds, output, sink
+                )
             return adapter.stream(
-                request, target, config, timeout_seconds, response_schema, sink
+                request, target, config, timeout_seconds, output, sink
             )
 
+        # 先同步解析候选链路：未知模型在开始推流前就能返回 404，
+        # 避免流已建立后只能通过 SSE 错误帧告知客户端
+        candidates = self._resolve_targets(request)
         return self._run_stream(
-            request, model_config, operation, supports=lambda _: True
-        )
-
-    def stream_responses(
-        self,
-        request: LLMRequest,
-        model_config: ModelConfig,
-        timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
-    ) -> AsyncIterator[str]:
-        def operation(
-            adapter: Provider,
-            target: ModelTarget,
-            config: ModelConfig,
-            sink: StreamSink,
-        ):
-            return adapter.stream_responses(  # type: ignore[attr-defined]
-                request, target, config, timeout_seconds, response_schema, sink
-            )
-
-        return self._run_stream(
-            request,
-            model_config,
-            operation,
-            supports=lambda a: isinstance(a, ResponsesCapable),
+            request, candidates, model_config, operation, supports=self._supports_protocol
         )

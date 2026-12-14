@@ -6,7 +6,7 @@ import pytest
 
 from app.core.errors import GatewayError
 from app.models.model_config import ModelConfig
-from app.models.request import LLMRequest
+from app.models.request import LLMRequest, StructuredOutput
 from app.providers.openai_compatible import OpenAICompatibleProvider
 
 
@@ -29,14 +29,14 @@ def _provider(create):
     return provider
 
 
-def _complete(provider, response_schema=None):
+def _complete(provider, output=None):
     return asyncio.run(
         provider.complete(
             LLMRequest(model="prod-chat", messages=[{"role": "user", "content": "hi"}]),
             _setting(),
             ModelConfig(supports_structured_output=True),
             5,
-            response_schema,
+            output,
         )
     )
 
@@ -70,7 +70,10 @@ def test_non_json_output_rejected_when_schema_required(client):
         )
 
     with pytest.raises(GatewayError) as exc_info:
-        _complete(_provider(create), response_schema={"type": "object"})
+        _complete(
+            _provider(create),
+            output=StructuredOutput(mode="json_schema", schema={"type": "object"}),
+        )
 
     assert exc_info.value.code == "INVALID_JSON_OUTPUT"
 
@@ -89,7 +92,10 @@ def test_schema_mismatch_rejected(client):
         "additionalProperties": False,
     }
     with pytest.raises(GatewayError) as exc_info:
-        _complete(_provider(create), response_schema=schema)
+        _complete(
+            _provider(create),
+            output=StructuredOutput(mode="json_schema", schema=schema),
+        )
 
     assert exc_info.value.code == "SCHEMA_VALIDATION_FAILED"
 
@@ -107,7 +113,9 @@ def test_valid_schema_output_passes(client):
         "required": ["answer"],
         "additionalProperties": False,
     }
-    content, usage = _complete(_provider(create), response_schema=schema)
+    content, usage = _complete(
+        _provider(create), output=StructuredOutput(mode="json_schema", schema=schema)
+    )
 
     assert content == '{"answer": "ok"}'
     assert (usage.input_tokens, usage.output_tokens) == (2, 1)

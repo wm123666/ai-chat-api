@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 六大功能冒烟验证：健康检查、普通对话、SSE 流式、结构化输出、提示词模板、审计聚合
+# 六项功能冒烟验证：健康检查、普通对话、SSE 流式、结构化输出（response_format）、提示词模板、审计聚合
 #
 # 用法：
 #   1. 先启动服务：uvicorn app.main:app --host 0.0.0.0 --port 8000
@@ -7,7 +7,7 @@
 #
 # 可选环境变量：
 #   BASE_URL        服务地址，默认 http://127.0.0.1:8000
-#   MODEL           目标模型组/模型名，默认 prod-chat
+#   MODEL          目标模型组，默认 prod-chat
 #   PROMPT_NAME     提示词模板名；留空时只校验模板列表接口
 #   PROMPT_VERSION  提示词模板版本，默认 v1
 
@@ -53,20 +53,20 @@ check_chat() {
   [[ "$code" == "200" ]] && grep -q '"content"' "$TMP_DIR/chat.json"
 }
 
-# 3. SSE 流式对话（同接口 stream=true）
+# 3. SSE 流式对话（专用接口 /chat/v1/llm/stream）
 check_stream() {
   curl -sSN -H 'Content-Type: application/json' \
-    -d "{\"model\":\"$MODEL\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"数到三\"}]}" \
-    "$BASE_URL/chat/v1/llm" > "$TMP_DIR/stream.txt" || return 1
+    -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"数到三\"}]}" \
+    "$BASE_URL/chat/v1/llm/stream" > "$TMP_DIR/stream.txt" || return 1
   grep -q '^data: {"token":' "$TMP_DIR/stream.txt" && grep -q '^data: \[DONE\]$' "$TMP_DIR/stream.txt"
 }
 
-# 4. 结构化输出
+# 4. 结构化输出（response_format）
 check_structured() {
   local code
   code=$(curl -sS -o "$TMP_DIR/structured.json" -w '%{http_code}' \
     -H 'Content-Type: application/json' \
-    -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"返回 JSON：{\\\"answer\\\": \\\"ok\\\"}\"}],\"response_schema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}},\"required\":[\"answer\"],\"additionalProperties\":false}}" \
+    -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"返回 JSON：{\\\"answer\\\": \\\"ok\\\"}\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"agent_response\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}},\"required\":[\"answer\"],\"additionalProperties\":false}}}}" \
     "$BASE_URL/chat/v1/llm" || echo 000)
   [[ "$code" == "200" ]] || return 1
   python3 - "$TMP_DIR/structured.json" <<'PY'
@@ -111,8 +111,8 @@ PY
 
 run_check "健康检查 GET /health" check_health
 run_check "非流式对话 POST /chat/v1/llm" check_chat
-run_check "SSE 流式对话 stream=true" check_stream
-run_check "结构化输出 response_schema" check_structured
+run_check "SSE 流式对话 POST /chat/v1/llm/stream" check_stream
+run_check "结构化输出 response_format" check_structured
 run_check "提示词模板 API" check_prompts
 run_check "审计聚合 GET /stats/traces" check_stats
 

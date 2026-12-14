@@ -6,9 +6,9 @@
 
 | 能力 | 说明 |
 |------|------|
-| 统一对话入口 | `POST /chat/v1/llm` 一次返回完整结果，`stream=true` 时自动切换为 SSE 流式 |
+| 统一对话入口 | `POST /chat/v1/llm` 一次返回完整结果；流式请走 `POST /chat/v1/llm/stream` |
 | 供应商适配 | 适配器注册表按 `provider` 取实现，OpenAI 兼容与 Azure OpenAI 分别由独立适配器承接 |
-| 动态路由 | 按请求 `model` 匹配 `model_group` 或 `model_name`，无匹配时回退全局主备模型 |
+| 动态路由 | 按请求 `model` 匹配 `model_group`，无匹配时返回 404 `MODEL_NOT_FOUND` |
 | 主备模型切换 | 单模型 3 次指数退避重试（0.5s / 1s / 2s）后切换备用模型，可重试判定见 `app/core/retry.py` |
 | 提示词模板 | 模板存于 PostgreSQL，Jinja2 渲染；提供可视化管理页面与 JSON API，按 `name + version` 调用 |
 | 模型配置管理 | 模型组内主备切换、权重排序，读取链路带 Redis 缓存 |
@@ -168,7 +168,7 @@ pytest -q
 
 ### 冒烟验证脚本
 
-服务启动后执行，覆盖健康检查、普通对话、SSE 流式、结构化输出、提示词模板与审计聚合六项功能：
+服务启动后执行，覆盖健康检查、普通对话、SSE 流式、结构化输出（`response_format`）、提示词模板与审计聚合六项功能：
 
 ```bash
 ./scripts/verify_all.sh
@@ -184,7 +184,7 @@ pytest -q
 
 ```json
 {
-  "model": "deepseek",
+  "model": "prod-chat",
   "messages": [
     {"role": "system", "content": "你是 Python 助手"},
     {"role": "user", "content": "写一个快排"}
@@ -197,24 +197,24 @@ pytest -q
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `model` | string | 目标模型：匹配 `model_group`（如 `prod-chat`）或 `model_name`（如 `deepseek-chat`） |
+| `model` | string | 目标模型组：匹配 `model_settings.model_group`（如 `prod-chat`） |
 | `messages` | array | 1~100 条，`role` 取 `system` / `user` / `assistant` |
 | `stream` | bool | 为 `true` 时同接口直接返回 SSE 流 |
-| `response_schema` | object | JSON Schema，用于结构化输出 |
+| `response_format` | object | 输出格式（OpenAI 兼容）：`text` / `json_object` / `json_schema` |
 | `timeout_seconds` | float | 默认 30，范围 (0, 120] |
 | `prompt` | object | 提示词模板选择，见下文 |
 
 `model` 的解析规则：
 
-1. 先按 `model_group` 精确匹配，取该组内全部模型（主模型优先、权重降序）；
-2. 再按 `model_name` 精确匹配；
-3. 都没有匹配时回退到全局主备模型（`is_primary` 主 → 备）。
+1. `model` 即逻辑模型组名，按 `model_group` 精确匹配，取该组内全部模型（主模型优先、权重降序）；
+2. 优先调用组内主模型（`is_primary=1`），主模型重试耗尽后依次切换组内备用模型；
+3. 组名不存在时直接返回 404 `MODEL_NOT_FOUND`（模型不存在），不再回退全局主备模型。
 
 响应体中 `model` 为实际服务的模型（发生切换时即为备用模型）。
 
 ### 流式对话
 
-`POST /chat/v1/llm/stream`，或在 `POST /chat/v1/llm` 中传 `"stream": true`，均返回 `text/event-stream`。
+`POST /chat/v1/llm/stream` 返回 `text/event-stream`。`POST /chat/v1/llm` 只做一次性返回，请求体带 `"stream": true` 会返回 `400 stream_not_supported`，并提示改用流式接口。
 
 严格按 SSE 帧输出：
 
@@ -230,29 +230,56 @@ data: [DONE]
 - 正常结束以 `data: [DONE]` 收尾；
 - 流内如果发生 `GatewayError`，会输出 `data: {"error": "...", "message": "..."}` 作为最后一帧，HTTP 状态码已固定为 200，客户端需按帧判断。
 
-### Responses API 对话
+### 上游协议选择
 
-同一套请求体，底层改走 OpenAI Responses API：
+对外只有一套输入输出（上述请求体与响应结构），OpenAI Chat Completions / Responses 两种上游协议的差异完全封装在网关内部，调用方无需也不应感知。协议按候选模型配置选择：
 
-- `POST /chat/v1/responses`：非流式，响应结构与 `/chat/v1/llm` 一致
-- `POST /chat/v1/responses/stream`：流式，SSE 帧格式与 `/chat/v1/llm/stream` 相同
+```json
+{"protocol": "responses"}
+```
 
-两条路由与 Chat Completions 版本共享主备切换、三维限流、审计与模板注入逻辑。
+- 在 `model_settings.extra_params` 中声明 `protocol`，取值 `chat`（默认，Chat Completions）或 `responses`；
+- 网关按候选链路逐个模型选择协议，同一请求主模型走 Responses、备用模型走 Chat 也可正常工作；
+- 声明 `responses` 但适配器未实现 `ResponsesCapable` 时，该候选被跳过，由下一个候选兜底；
+- 两种协议共享主备切换、三维限流、指数退避重试、审计与模板注入逻辑。
 
 ### 结构化输出
 
-在请求中传 `response_schema`，网关按模型能力选择约束方式：
+通过 `response_format` 声明输出格式，语义与 OpenAI 对齐：
 
-- `json_schema`：使用 `response_format=json_schema`（严格模式）
-- `json_object`：退化为 `json_object`，并把 Schema 说明前置为 system 消息
+```json
+{
+  "model": "prod-chat",
+  "messages": [{"role": "user", "content": "返回一个答案"}],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "agent_response",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
 
-`stream` 与 `response_schema` 不能同时使用。
+`response_format.type` 的取值：
+
+- `json_schema`：必须带 `json_schema`（含 `schema`，可选 `name` / `strict`），上游使用严格模式，返回内容按该 Schema 校验；
+- `json_object`：只要求返回合法 JSON 对象，不做 Schema 校验；
+- `text`：不约束输出格式，等价于不传。
+
+`stream` 与结构化输出（`response_format` 的 `json_object` / `json_schema`）不能同时使用：`/chat/v1/llm` 返回 400 `stream_not_supported`，`/chat/v1/llm/stream` 返回 400 `structured_output_not_supported`。
 
 ### 提示词模板调用
 
 ```json
 {
-  "model": "deepseek",
+  "model": "prod-chat",
   "messages": [{"role": "user", "content": "怎么退货"}],
   "prompt": {
     "name": "customer_support",
@@ -287,7 +314,6 @@ data: [DONE]
 | 字段 | 说明 |
 |------|------|
 | `supports_structured_output` | 覆盖该模型是否支持结构化输出，默认继承请求级配置 |
-| `structured_output_mode` | 结构化输出模式：`json_schema` 或 `json_object` |
 | `default_headers` | 附加到上游请求的自定义请求头（适配第三方网关鉴权） |
 | `api_version` | Azure OpenAI 必填的 API 版本 |
 
@@ -374,7 +400,7 @@ JSON API：
 
 ### 动态路由与重试
 
-`LLMGateway` 按请求 `model` 解析候选链路（`model_group` 优先，其次 `model_name`，无匹配时回退全局主备并记录 `model_not_matched_fallback` 告警），再按每个候选的 `provider` 从注册表选择适配器，逐个模型尝试：
+`LLMGateway` 按请求 `model`（即 `model_group`）解析组内候选链路（主模型优先、权重降序；组名不存在时返回 404 `MODEL_NOT_FOUND` 并落审计 `error_code=MODEL_NOT_FOUND`），再按每个候选的 `provider` 从注册表选择适配器，逐个模型尝试：
 
 - 单模型最多 3 次，可重试错误按 0.5s / 1s / 2s 指数退避；耗尽后才切换下一个候选模型
 - 仅当 `is_retryable(exc)` 为真（连接失败、超时、限流、`TimeoutError`、`ConnectionError`）才重试
@@ -383,7 +409,8 @@ JSON API：
 - 流式场景只在**首个 token 吐出之前**允许重试，已输出内容后断流不再重试，避免向客户端重复推送
 - 单个候选的适配器未注册或异常时跳过该候选，继续尝试后续模型
 - 全部候选都只被限流跳过（未发生真实调用）时返回 `429 RATE_LIMITED`；若发生过真实失败，则抛出最后一次的真实异常
-- 每个候选的结构化输出能力可由 `extra_params` 覆盖请求级配置；未声明支持却被要求输出 Schema 时返回 `400 STRUCTURED_OUTPUT_UNSUPPORTED`
+- 每个候选的结构化输出能力可由 `extra_params` 覆盖请求级配置；未声明支持却被要求结构化输出时返回 `400 STRUCTURED_OUTPUT_UNSUPPORTED`
+- 上游协议同样由候选 `extra_params.protocol` 决定（`chat` 默认 / `responses`），对外仅暴露统一的 `complete` / `stream` 入口
 
 ### 供应商适配器
 
@@ -398,7 +425,7 @@ JSON API：
 
 ### Responses API 支持
 
-除 Chat Completions 外，`OpenAICompatibleProvider` 另提供 `complete_responses` / `stream_responses`，走 OpenAI Responses API：请求使用 `input` 字段，结构化输出通过 `text.format` 约束，流式增量来自 `response.output_text.delta` 事件，用量取事件中的 `input_tokens` / `output_tokens`。两者同样具备动态路由、指数退避重试、三维限流与调用审计。
+`OpenAICompatibleProvider` 同时实现 Chat Completions 与 Responses 两种协议：Responses 请求使用 `input` 字段，结构化输出通过 `text.format` 约束，流式增量来自 `response.output_text.delta` 事件，用量取事件中的 `input_tokens` / `output_tokens`。两种协议对外共用 `/chat/v1/llm` 与 `/chat/v1/llm/stream`，由网关按模型配置 `extra_params.protocol` 在内部选择并分发。
 
 ### 调用审计
 
@@ -415,7 +442,7 @@ JSON API：
 | | 401 / 403 认证失败 | `AUTH_FAILED`，不重试，直接抛出 |
 | | 其它 4xx | `UPSTREAM_HTTP_ERROR`，不重试 |
 | 响应结构 | 非流式缺少 `choices` / `message.content`；流式事件缺少 `type`、未收到 `response.completed` 或没有任何增量 | `INVALID_UPSTREAM_RESPONSE` |
-| 输出内容 | 传了 `response_schema` 时，输出必须是合法 JSON 且通过 JSON Schema 校验 | `INVALID_JSON_OUTPUT` / `SCHEMA_VALIDATION_FAILED` |
+| 输出内容 | `response_format.type=json_schema` 时，输出必须是合法 JSON 且通过 JSON Schema 校验 | `INVALID_JSON_OUTPUT` / `SCHEMA_VALIDATION_FAILED` |
 
 连接与状态码判定集中在 `app/core/retry.py`，结构校验与 Schema 校验在 `OpenAICompatibleProvider` 内完成；重试耗尽后抛出最后一次真实异常对应的错误码。
 
@@ -432,7 +459,7 @@ JSON API：
 以下为当前实现的既定约束，部署前需了解：
 
 1. **建表由人工完成**：服务不再执行 `create_all`，启动前需按 `sql/` 下的 DDL 建好 `model_settings`、`prompt_templates` 与 `call_traces`；表不存在时相关接口会直接报错（审计落库失败仅告警）。
-2. **模型配置需初始化**：`model_settings` 为空时对话接口返回 `MODEL_NOT_CONFIGURED`，需执行 `sql/seed_model_settings.sql` 或调用 `POST /models/create`。
+2. **模型配置需初始化**：严格路由模式下 `model_settings` 中无匹配记录时对话接口返回 404 `MODEL_NOT_FOUND`，需执行 `sql/seed_model_settings.sql` 或调用 `POST /models/create`。
 3. **单价表需维护**：`app/config/pricing.py` 按模型名登记每百万 Token 单价；未登记的模型成本记 0 并输出 `price_missing` 告警日志。
 4. **审计落库失败不阻断调用**：`call_traces` 不可写时只输出 `trace_persist_failed` 告警，接口仍正常返回。
 5. **SSE 错误帧**：流式开始后 HTTP 状态码已固定，路由层只能通过 `data: {"error": ...}` 帧传递错误，客户端需解析帧内容。

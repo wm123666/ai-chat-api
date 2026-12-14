@@ -7,7 +7,7 @@ from openai import AsyncAzureOpenAI
 from app.core.errors import GatewayError
 from app.models.model_config import ModelConfig
 from app.models.model_target import ModelTarget
-from app.models.request import LLMRequest
+from app.models.request import LLMRequest, StructuredOutput
 from app.providers import get_provider
 from app.providers.azure_openai import AzureOpenAIProvider
 from app.providers.openai_compatible import OpenAICompatibleProvider
@@ -95,7 +95,7 @@ def test_structured_output_unsupported_raises():
                 _target(),
                 ModelConfig(supports_structured_output=False),
                 5,
-                {"type": "object"},
+                StructuredOutput(mode="json_schema", schema={"type": "object"}),
             )
         )
 
@@ -105,16 +105,14 @@ def test_structured_output_unsupported_raises():
 def test_model_config_from_extra_params_overrides_defaults():
     default = ModelConfig(supports_structured_output=True)
 
-    config = ModelConfig.from_extra_params(
-        {"supports_structured_output": "false", "structured_output_mode": "json_object"},
-        default,
-    )
+    config = ModelConfig.from_extra_params({"supports_structured_output": "false"}, default)
     assert config.supports_structured_output is False
-    assert config.structured_output_mode == "json_object"
 
-    fallback = ModelConfig.from_extra_params({"structured_output_mode": "bogus"}, default)
-    assert fallback.supports_structured_output is True
-    assert fallback.structured_output_mode == "json_schema"
+    # 协议默认走 Chat Completions，可由 extra_params 覆盖为 Responses
+    assert config.protocol == "chat"
+    responses = ModelConfig.from_extra_params({"protocol": "responses"}, default)
+    assert responses.protocol == "responses"
+    assert ModelConfig.from_extra_params({"protocol": "bogus"}, default).protocol == "chat"
 
 
 def test_stream_uses_unified_request_builder():
@@ -143,18 +141,85 @@ def test_stream_uses_unified_request_builder():
             async for piece in provider.stream(
                 _request(),
                 _target(),
-                ModelConfig(
-                    supports_structured_output=True,
-                    structured_output_mode="json_object",
-                ),
+                ModelConfig(supports_structured_output=True),
                 5,
-                {"type": "object"},
+                StructuredOutput(mode="json_schema", schema={"type": "object"}),
                 sink,
             )
         ]
 
     assert asyncio.run(collect()) == []
     assert seen["stream"] is True
-    assert seen["response_format"] == {"type": "json_object"}
+    assert seen["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "agent_response", "strict": True, "schema": {"type": "object"}},
+    }
     assert seen["timeout"] == 5
-    assert seen["messages"][0]["role"] == "system"
+    assert seen["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def _recording_provider(response):
+    """构造一个记录上游请求体的 provider，避免触网。"""
+    seen: dict = {}
+
+    class FakeCompletions:
+        async def create(self, **kwargs):
+            seen.update(kwargs)
+            return response
+
+    provider = OpenAICompatibleProvider()
+    provider._build_client = lambda target: (
+        SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions())),
+        target.model_name,
+    )
+    return provider, seen
+
+
+def test_response_format_json_schema_uses_client_name_and_strict():
+    provider, seen = _recording_provider(
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+            usage=None,
+        )
+    )
+    output = StructuredOutput(
+        mode="json_schema",
+        schema={"type": "object"},
+        name="answer",
+        strict=False,
+    )
+
+    asyncio.run(
+        provider.complete(
+            _request(), _target(), ModelConfig(supports_structured_output=True), 5, output
+        )
+    )
+
+    assert seen["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "strict": False, "schema": {"type": "object"}},
+    }
+
+
+def test_response_format_json_object_without_schema_skips_validation():
+    """显式 json_object 且未给 Schema 时，只约束 JSON 形态，不注入提示词也不校验内容。"""
+    provider, seen = _recording_provider(
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="not-json"))],
+            usage=None,
+        )
+    )
+
+    content, _ = asyncio.run(
+        provider.complete(
+            _request(),
+            _target(),
+            ModelConfig(supports_structured_output=True),
+            5,
+            StructuredOutput(mode="json_object"),
+        )
+    )
+
+    assert content == "not-json"
+    assert seen["response_format"] == {"type": "json_object"}
+    assert all(message["role"] != "system" for message in seen["messages"])

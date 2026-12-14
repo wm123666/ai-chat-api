@@ -79,7 +79,7 @@ def test_primary_rate_limited_falls_back_to_backup(client):
 
     class FakeAdapter:
         async def complete(
-            self, request, model_setting, model_config, timeout_seconds, response_schema
+            self, request, model_setting, model_config, timeout_seconds, output
         ):
             called_models.append(model_setting.model_name)
             return "ok", Usage(input_tokens=1, output_tokens=1)
@@ -123,7 +123,7 @@ def test_all_candidates_rate_limited_returns_429(client):
 
     class FakeAdapter:
         async def complete(
-            self, request, model_setting, model_config, timeout_seconds, response_schema
+            self, request, model_setting, model_config, timeout_seconds, output
         ):
             raise AssertionError("限流模型不应发生真实调用")
 

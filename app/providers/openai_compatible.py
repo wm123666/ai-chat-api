@@ -9,7 +9,7 @@ from .protocol import Provider, ResponsesCapable, StreamSink
 from ..core.errors import GatewayError
 from ..models.model_config import ModelConfig
 from ..models.model_target import ModelTarget
-from ..models.request import LLMRequest
+from ..models.request import LLMRequest, StructuredOutput
 from ..models.usage import Usage
 
 logger = logging.getLogger("llm_gateway")
@@ -62,11 +62,22 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
         return headers if isinstance(headers, dict) and headers else None
 
     @staticmethod
+    def _ensure_structured_supported(model_config: ModelConfig) -> None:
+        """被要求结构化输出但模型未声明该能力时，在上游调用前快速失败。"""
+        if not model_config.supports_structured_output:
+            raise GatewayError(
+                "STRUCTURED_OUTPUT_UNSUPPORTED",
+                "当前模型未声明支持结构化输出",
+                400,
+            )
+
+    @classmethod
     def _build_request_data(
+        cls,
         request: LLMRequest,
         model_name: str,
         model_config: ModelConfig,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
         timeout_seconds: float,
     ) -> dict[str, Any]:
         """构建 Chat Completions 请求体，模型名随候选模型切换。"""
@@ -75,43 +86,29 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
             "messages": [message.model_dump() for message in request.messages],
             "timeout": timeout_seconds,
         }
-        if response_schema is not None:
-            if not model_config.supports_structured_output:
-                raise GatewayError(
-                    "STRUCTURED_OUTPUT_UNSUPPORTED",
-                    "当前模型未声明支持结构化输出",
-                    400,
-                )
-            if model_config.structured_output_mode == "json_schema":
-                request_data["response_format"] = {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "agent_response",
-                        "strict": True,
-                        "schema": response_schema,
-                    },
-                }
-            else:
-                request_data["response_format"] = {"type": "json_object"}
-                request_data["messages"] = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "只返回一个合法 JSON 对象，必须严格符合下列 JSON Schema，"
-                            "不要返回 Markdown 或额外文字："
-                            f"{json.dumps(response_schema, ensure_ascii=False)}"
-                        ),
-                    },
-                    *request_data["messages"],
-                ]
+        if output is None:
+            return request_data
+        cls._ensure_structured_supported(model_config)
+        if output.mode == "json_schema":
+            request_data["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": output.name,
+                    "strict": output.strict,
+                    "schema": output.schema,
+                },
+            }
+        else:
+            request_data["response_format"] = {"type": "json_object"}
         return request_data
 
-    @staticmethod
+    @classmethod
     def _build_responses_request(
+        cls,
         request: LLMRequest,
         model_name: str,
         model_config: ModelConfig,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
         timeout_seconds: float,
     ) -> dict[str, Any]:
         """构建 Responses API 请求体，input 直接复用统一的 Message 结构。"""
@@ -121,36 +118,21 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
             "input": input_items,
             "timeout": timeout_seconds,
         }
-        if response_schema is not None:
-            if not model_config.supports_structured_output:
-                raise GatewayError(
-                    "STRUCTURED_OUTPUT_UNSUPPORTED",
-                    "当前模型未声明支持结构化输出",
-                    400,
-                )
-            if model_config.structured_output_mode == "json_schema":
-                # Responses API 用 text.format 承载结构化输出约束
-                request_data["text"] = {
-                    "format": {
-                        "type": "json_schema",
-                        "name": "agent_response",
-                        "strict": True,
-                        "schema": response_schema,
-                    }
+        if output is None:
+            return request_data
+        cls._ensure_structured_supported(model_config)
+        if output.mode == "json_schema":
+            # Responses API 用 text.format 承载结构化输出约束
+            request_data["text"] = {
+                "format": {
+                    "type": "json_schema",
+                    "name": output.name,
+                    "strict": output.strict,
+                    "schema": output.schema,
                 }
-            else:
-                request_data["text"] = {"format": {"type": "json_object"}}
-                request_data["input"] = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "只返回一个合法 JSON 对象，必须严格符合下列 JSON Schema，"
-                            "不要返回 Markdown 或额外文字："
-                            f"{json.dumps(response_schema, ensure_ascii=False)}"
-                        ),
-                    },
-                    *input_items,
-                ]
+            }
+        else:
+            request_data["text"] = {"format": {"type": "json_object"}}
         return request_data
 
     # ------------------------------------------------------------------ #
@@ -158,9 +140,9 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
     # ------------------------------------------------------------------ #
     @staticmethod
     def _parse_completion(
-        completion: Any, response_schema: dict[str, Any] | None
+        completion: Any, output: StructuredOutput | None
     ) -> tuple[str, Usage]:
-        """校验非流式 Chat 响应结构，并在提供 Schema 时校验输出 JSON 是否合规。"""
+        """校验非流式 Chat 响应结构，并在给出 Schema 时校验输出 JSON 是否合规。"""
         choices = getattr(completion, "choices", None)
         if not choices:
             raise GatewayError("INVALID_UPSTREAM_RESPONSE", "上游响应缺少 choices", 502)
@@ -173,12 +155,12 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
             input_tokens=getattr(raw_usage, "prompt_tokens", 0) if raw_usage else 0,
             output_tokens=getattr(raw_usage, "completion_tokens", 0) if raw_usage else 0,
         )
-        if response_schema is not None:
-            OpenAICompatibleProvider._validate_schema(content, response_schema)
+        if output is not None and output.schema is not None:
+            OpenAICompatibleProvider._validate_schema(content, output.schema)
         return content, usage
 
     @staticmethod
-    def _validate_schema(content: str, response_schema: dict[str, Any]) -> None:
+    def _validate_schema(content: str, schema: dict[str, Any]) -> None:
         """校验模型输出既是合法 JSON，又满足调用方给出的 JSON Schema。"""
         try:
             payload = json.loads(content)
@@ -187,11 +169,11 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
                 "INVALID_JSON_OUTPUT", f"模型输出不是合法 JSON：{exc.msg}", 502
             ) from exc
         try:
-            validate_json_schema(payload, response_schema)
+            validate_json_schema(payload, schema)
         except ValidationError as exc:
             raise GatewayError(
                 "SCHEMA_VALIDATION_FAILED",
-                f"模型输出不符合 response_schema：{exc.message}",
+                f"模型输出不符合指定 JSON Schema：{exc.message}",
                 502,
             ) from exc
 
@@ -227,15 +209,15 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
         target: ModelTarget,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
     ) -> tuple[str, Usage]:
         client, model_name = self._build_client(target)
         completion = await client.chat.completions.create(
             **self._build_request_data(
-                request, model_name, model_config, response_schema, timeout_seconds
+                request, model_name, model_config, output, timeout_seconds
             )
         )
-        return self._parse_completion(completion, response_schema)
+        return self._parse_completion(completion, output)
 
     async def stream(
         self,
@@ -243,13 +225,13 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
         target: ModelTarget,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
         sink: StreamSink,
     ):
         client, model_name = self._build_client(target)
         # 与非流式共用请求体构建，避免两套翻译逻辑随协议演进漂移
         request_data = self._build_request_data(
-            request, model_name, model_config, response_schema, timeout_seconds
+            request, model_name, model_config, output, timeout_seconds
         )
         request_data["stream"] = True
         response = await client.chat.completions.create(**request_data)
@@ -272,12 +254,12 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
         target: ModelTarget,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
     ) -> tuple[str, Usage]:
         client, model_name = self._build_client(target)
         response = await client.responses.create(
             **self._build_responses_request(
-                request, model_name, model_config, response_schema, timeout_seconds
+                request, model_name, model_config, output, timeout_seconds
             )
         )
         content = self._extract_responses_text(response)
@@ -286,8 +268,8 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
                 "INVALID_UPSTREAM_RESPONSE", "上游 Responses 响应缺少输出文本", 502
             )
         usage = self._extract_responses_usage(getattr(response, "usage", None))
-        if response_schema is not None:
-            self._validate_schema(content, response_schema)
+        if output is not None and output.schema is not None:
+            self._validate_schema(content, output.schema)
         return content, usage
 
     async def stream_responses(
@@ -296,13 +278,13 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
         target: ModelTarget,
         model_config: ModelConfig,
         timeout_seconds: float,
-        response_schema: dict[str, Any] | None,
+        output: StructuredOutput | None,
         sink: StreamSink,
     ):
         client, model_name = self._build_client(target)
         response = await client.responses.create(
             **self._build_responses_request(
-                request, model_name, model_config, response_schema, timeout_seconds
+                request, model_name, model_config, output, timeout_seconds
             ),
             stream=True,
         )

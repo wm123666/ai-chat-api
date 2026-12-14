@@ -32,7 +32,7 @@ class _ChatAdapter:
         self.calls: list[str] = []
 
     async def complete(
-        self, request, target, model_config, timeout_seconds, response_schema
+        self, request, target, model_config, timeout_seconds, output
     ):
         self.calls.append(target.model_name)
         return self.content, Usage(input_tokens=1, output_tokens=1)
@@ -41,15 +41,21 @@ class _ChatAdapter:
 class _ResponsesAdapter(_ChatAdapter):
     """同时实现 Responses 能力的假适配器。"""
 
+    def __init__(self, content: str):
+        super().__init__(content)
+        self.protocols: list[str] = []
+
     async def complete_responses(
-        self, request, target, model_config, timeout_seconds, response_schema
+        self, request, target, model_config, timeout_seconds, output
     ):
+        self.protocols.append("responses")
         self.calls.append(target.model_name)
         return self.content, Usage(input_tokens=1, output_tokens=1)
 
     async def stream_responses(
-        self, request, target, model_config, timeout_seconds, response_schema, sink
+        self, request, target, model_config, timeout_seconds, output, sink
     ):
+        self.protocols.append("responses-stream")
         self.calls.append(target.model_name)
         yield self.content
 
@@ -100,6 +106,37 @@ def test_registry_normalizes_and_rejects_unknown():
     assert exc_info.value.code == "PROVIDER_NOT_SUPPORTED"
 
 
+def test_gateway_dispatches_protocol_from_model_config(client):
+    """同一入口按候选 extra_params.protocol 选择 Chat 或 Responses 传输。"""
+    provider = f"protocol-{uuid.uuid4().hex[:8]}"
+    adapter = _ResponsesAdapter("resp-content")
+    register_provider(provider, adapter)
+
+    responses_setting = _setting("model-responses", provider, protocol="responses")
+    chat_setting = _setting("model-chat", provider)
+
+    gateway = LLMGateway()
+    config = ModelConfig(supports_structured_output=True)
+
+    gateway._resolve_candidates = lambda requested_model: [responses_setting]
+    asyncio.run(gateway.complete(_request(), config, 5, None))
+    assert adapter.protocols == ["responses"]
+
+    async def collect():
+        return [
+            piece
+            async for piece in gateway.stream(_request(), config, 5, None)
+        ]
+
+    assert asyncio.run(collect()) == ["resp-content"]
+    assert adapter.protocols == ["responses", "responses-stream"]
+
+    # 未声明 protocol 时仍走 Chat Completions，保持原有默认行为
+    gateway._resolve_candidates = lambda requested_model: [chat_setting]
+    asyncio.run(gateway.complete(_request(), config, 5, None))
+    assert adapter.protocols == ["responses", "responses-stream"]
+
+
 def test_rate_limited_takes_precedence_over_unsupported(client):
     """候选同时存在「不支持该调用方式」与「已限流」时，应返回 429。"""
     chat_provider = f"chat-only-{uuid.uuid4().hex[:8]}"
@@ -107,8 +144,11 @@ def test_rate_limited_takes_precedence_over_unsupported(client):
     register_provider(chat_provider, _ChatAdapter("chat"))
     register_provider(limited_provider, _ResponsesAdapter("limited"))
 
-    unsupported = _setting("model-chat-only", chat_provider)
-    limited = _setting("model-limited", limited_provider, max_concurrency=1)
+    # 两个候选都声明 responses 协议：前者适配器不支持该协议被跳过，后者被限流
+    unsupported = _setting("model-responses-unsupported", chat_provider, protocol="responses")
+    limited = _setting(
+        "model-limited", limited_provider, protocol="responses", max_concurrency=1
+    )
 
     gateway = LLMGateway()
     gateway._resolve_candidates = lambda requested_model: [unsupported, limited]
@@ -118,7 +158,7 @@ def test_rate_limited_takes_precedence_over_unsupported(client):
     try:
         with pytest.raises(GatewayError) as exc_info:
             asyncio.run(
-                gateway.complete_responses(
+                gateway.complete(
                     _request(), ModelConfig(supports_structured_output=True), 5, None
                 )
             )
@@ -127,3 +167,32 @@ def test_rate_limited_takes_precedence_over_unsupported(client):
 
     assert exc_info.value.code == "RATE_LIMITED"
     assert exc_info.value.status_code == 429
+
+
+def test_unknown_model_returns_model_not_found():
+    """严格路由：未知模型返回 404 MODEL_NOT_FOUND，不再回退全局主备。"""
+    gateway = LLMGateway()
+    gateway._resolve_candidates = lambda requested_model: []
+
+    with pytest.raises(GatewayError) as exc_info:
+        asyncio.run(
+            gateway.complete(
+                _request(), ModelConfig(supports_structured_output=True), 5, None
+            )
+        )
+
+    assert exc_info.value.code == "MODEL_NOT_FOUND"
+    assert exc_info.value.status_code == 404
+    assert "模型组" in exc_info.value.message
+
+
+def test_unknown_model_stream_rejected_before_streaming():
+    """流式入口同样在开始推流前拒绝未知模型，避免只能靠 SSE 错误帧告知。"""
+    gateway = LLMGateway()
+    gateway._resolve_candidates = lambda requested_model: []
+
+    with pytest.raises(GatewayError) as exc_info:
+        gateway.stream(_request(), ModelConfig(supports_structured_output=True), 5, None)
+
+    assert exc_info.value.code == "MODEL_NOT_FOUND"
+    assert exc_info.value.status_code == 404

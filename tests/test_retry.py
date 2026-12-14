@@ -30,14 +30,14 @@ class _FakeAdapter:
         self._behavior = behavior
 
     async def complete(
-        self, request, model_setting, model_config, timeout_seconds, response_schema
+        self, request, model_setting, model_config, timeout_seconds, output
     ):
         self.calls.append(model_setting.model_name)
         content = await self._behavior(model_setting.model_name, len(self.calls))
         return content, Usage(input_tokens=1, output_tokens=1)
 
     async def stream(
-        self, request, model_setting, model_config, timeout_seconds, response_schema, sink
+        self, request, model_setting, model_config, timeout_seconds, output, sink
     ):
         self.calls.append(model_setting.model_name)
         yield "ok"

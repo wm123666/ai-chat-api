@@ -4,7 +4,7 @@ from app.models.usage import Usage
 class _FakeProvider:
     """替代真实供应商调用，避免测试触网。"""
 
-    async def complete(self, request, model_config, timeout_seconds, response_schema):
+    async def complete(self, request, model_config, timeout_seconds, output):
         return "fake-model", "你好", Usage(input_tokens=3, output_tokens=2)
 
 
@@ -25,15 +25,7 @@ def test_chat_returns_usage_and_latency(client, monkeypatch):
     assert body["attempts"] >= 1
 
 
-def test_chat_stream_flag_returns_sse_frames(client, monkeypatch):
-    import app.routers.chat as chat_router
-
-    class _StreamProvider:
-        async def stream(self, request, model_config, timeout_seconds, response_schema):
-            yield "he"
-            yield "llo"
-
-    monkeypatch.setattr(chat_router, "gateway_provider", _StreamProvider())
+def test_chat_rejects_stream_flag(client):
     response = client.post(
         "/chat/v1/llm",
         json={
@@ -42,13 +34,10 @@ def test_chat_stream_flag_returns_sse_frames(client, monkeypatch):
             "messages": [{"role": "user", "content": "hi"}],
         },
     )
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("text/event-stream")
-    assert response.text == (
-        'data: {"token": "he"}\n\n'
-        'data: {"token": "llo"}\n\n'
-        "data: [DONE]\n\n"
-    )
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"] == "stream_not_supported"
+    assert "/chat/v1/llm/stream" in body["message"]
 
 
 def test_chat_rejects_unknown_field(client):
@@ -79,56 +68,84 @@ def test_chat_unknown_prompt_template(client, monkeypatch):
     assert response.json()["error"] == "unknown_prompt_template"
 
 
-def test_responses_endpoint_returns_content_and_usage(client, monkeypatch):
-    import app.routers.chat as chat_router
-    from app.models.usage import Usage
-
-    class FakeProvider:
-        async def complete_responses(self, request, model_config, timeout_seconds, response_schema):
-            return "gpt-4o-mini", "响应内容", Usage(input_tokens=2, output_tokens=1)
-
-    monkeypatch.setattr(chat_router, "gateway_provider", FakeProvider())
-    response = client.post(
-        "/chat/v1/responses",
-        json={"model": "deepseek", "messages": [{"role": "user", "content": "hi"}]},
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["model"] == "gpt-4o-mini"
-    assert body["content"] == "响应内容"
-    assert body["usage"] == {"input_tokens": 2, "output_tokens": 1}
-    assert body["latency_ms"] >= 0
-
-
-def test_responses_stream_endpoint_passes_through_chunks(client, monkeypatch):
+def test_chat_accepts_json_schema_response_format(client, monkeypatch):
     import app.routers.chat as chat_router
 
-    class FakeProvider:
-        async def stream_responses(self, request, model_config, timeout_seconds, response_schema):
-            yield "he"
-            yield "llo"
+    captured = {}
 
-    monkeypatch.setattr(chat_router, "gateway_provider", FakeProvider())
+    class _Provider:
+        async def complete(self, request, model_config, timeout_seconds, output):
+            captured["output"] = output
+            return "fake-model", '{"answer": "ok"}', Usage(input_tokens=1, output_tokens=1)
+
+    monkeypatch.setattr(chat_router, "gateway_provider", _Provider())
     response = client.post(
-        "/chat/v1/responses/stream",
-        json={"model": "deepseek", "messages": [{"role": "user", "content": "hi"}]},
-    )
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("text/event-stream")
-    assert response.text == (
-        'data: {"token": "he"}\n\n'
-        'data: {"token": "llo"}\n\n'
-        "data: [DONE]\n\n"
-    )
-
-
-def test_responses_endpoint_rejects_stream_flag(client):
-    response = client.post(
-        "/chat/v1/responses",
+        "/chat/v1/llm",
         json={
             "model": "deepseek",
-            "stream": True,
             "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "strict": True,
+                    "schema": {"type": "object"},
+                },
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured["output"].mode == "json_schema"
+    assert captured["output"].schema == {"type": "object"}
+    assert captured["output"].name == "answer"
+
+
+def test_chat_accepts_json_object_response_format(client, monkeypatch):
+    import app.routers.chat as chat_router
+
+    captured = {}
+
+    class _Provider:
+        async def complete(self, request, model_config, timeout_seconds, output):
+            captured["output"] = output
+            return "fake-model", '{"answer": "ok"}', Usage(input_tokens=1, output_tokens=1)
+
+    monkeypatch.setattr(chat_router, "gateway_provider", _Provider())
+    response = client.post(
+        "/chat/v1/llm",
+        json={
+            "model": "deepseek",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"},
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured["output"].mode == "json_object"
+    assert captured["output"].schema is None
+
+
+def test_chat_rejects_json_schema_format_without_schema(client):
+    response = client.post(
+        "/chat/v1/llm",
+        json={
+            "model": "deepseek",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema"},
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_chat_stream_rejects_structured_output(client):
+    response = client.post(
+        "/chat/v1/llm/stream",
+        json={
+            "model": "deepseek",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"},
         },
     )
     assert response.status_code == 400
+    assert response.json()["error"] == "structured_output_not_supported"

@@ -3,7 +3,7 @@ import uuid
 from types import SimpleNamespace
 
 from app.models.model_config import ModelConfig
-from app.models.request import LLMRequest
+from app.models.request import LLMRequest, StructuredOutput
 from app.providers.openai_compatible import OpenAICompatibleProvider
 from app.providers.protocol import StreamSink
 
@@ -116,3 +116,34 @@ def test_stream_responses_yields_deltas_and_writes_usage_to_sink(client):
 
     assert chunks == ["he", "llo"]
     assert (sink.usage.input_tokens, sink.usage.output_tokens) == (5, 3)
+
+
+def test_complete_responses_maps_structured_output_to_text_format(client):
+    seen: dict = {}
+
+    async def create(**kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(
+            output_text='{"ok": true}',
+            usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+        )
+
+    output = StructuredOutput(
+        mode="json_schema", schema={"type": "object"}, name="answer", strict=True
+    )
+
+    content, _ = asyncio.run(
+        _provider(create).complete_responses(
+            _request(), _setting(), ModelConfig(supports_structured_output=True), 5, output
+        )
+    )
+
+    assert content == '{"ok": true}'
+    assert seen["text"] == {
+        "format": {
+            "type": "json_schema",
+            "name": "answer",
+            "strict": True,
+            "schema": {"type": "object"},
+        }
+    }

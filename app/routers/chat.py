@@ -48,42 +48,39 @@ async def _sse_stream(source: AsyncIterator[str]) -> AsyncIterator[str]:
 
 @router.post("/v1/llm", response_model=LLMResponse)
 async def chat(request: LLMRequest):
-    """普通聊天接口——一次返回完整结果；stream=true 时自动切换为 SSE 流式
+    """统一聊天接口——一次返回完整结果；流式请求请改用 /v1/llm/stream
+
+    底层协议（OpenAI Chat Completions / Responses）由网关按模型配置内部选择，
+    调用方无需感知，输入输出保持一致；model 为模型组名，不存在时返回 404。
 
     请求示例:
- ```json
+```json
     {
-      "model": "deepseek",
+      "model": "prod-chat",
       "messages": [
         {"role": "system", "content": "你是 Python 助手"},
         {"role": "user", "content": "写一个快排"}
       ],
-      "temperature": 0.7
+      "response_format": {"type": "json_object"}
     }
     """
     try:
         model_config = DEFAULT_MODEL_CONFIG
+
+        if request.stream:
+            # 本接口只做一次性返回，流式由专用接口负责，避免调用方误用
+            raise GatewayError(
+                "stream_not_supported",
+                "该接口不支持流式返回，请改用 POST /chat/v1/llm/stream 接口",
+                status_code=400,
+            )
+
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
         request.messages = build_messages(request)
 
-        if request.stream:
-            # stream=true 时直接返回 SSE，无需再让客户端改用其它路径
-            return StreamingResponse(
-                _sse_stream(
-                    gateway_provider.stream(
-                        request,
-                        model_config,
-                        request.timeout_seconds,
-                        request.response_schema,
-                    )
-                ),
-                media_type="text/event-stream",
-                headers=SSE_HEADERS,
-            )
-
         started = time.perf_counter()
         model_name, content, usage = await gateway_provider.complete(
-            request, model_config, request.timeout_seconds, request.response_schema
+            request, model_config, request.timeout_seconds, request.structured_output()
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
         logger.info(
@@ -106,6 +103,7 @@ async def chat(request: LLMRequest):
         logger.error("chat.unexpected_error", error=str(e))
         raise HTTPException(status_code=500, detail=f"服务器内部错误: {e}")
 
+
 @router.post("/v1/llm/stream")
 async def chat_stream(request: LLMRequest):
     """
@@ -113,18 +111,29 @@ async def chat_stream(request: LLMRequest):
     响应格式: Server - Sent Events
     每条事件格式: data: {"token": "Hello"}\\n\\n
     最终事件: data: [DONE]\\n\\n
+
+    与 /chat/v1/llm 共用同一套网关能力，底层协议同样由网关内部决定。
     """
-# 强制 stream 模式（忽略请求体中的 stream 字段）
+    # 强制 stream 模式（忽略请求体中的 stream 字段）
     request.stream = True
 
     try:
+        output = request.structured_output()
+        # 流式响应无法在断开前校验最终 JSON，与非流式接口保持一致地拒绝结构化输出
+        if output is not None:
+            raise GatewayError(
+                "structured_output_not_supported",
+                "流式接口不支持结构化输出（response_format），请改用 POST /chat/v1/llm 接口",
+                status_code=400,
+            )
+
         # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
         request.messages = build_messages(request)
         model_config = DEFAULT_MODEL_CONFIG
         return StreamingResponse(
             _sse_stream(
                 gateway_provider.stream(
-                    request, model_config, request.timeout_seconds, request.response_schema
+                    request, model_config, request.timeout_seconds, output
                 )
             ),
             media_type="text/event-stream",
@@ -134,75 +143,4 @@ async def chat_stream(request: LLMRequest):
         raise
     except Exception as e:
         logger.error("chat_stream.unexpected_error", error=str(e))
-        raise HTTPException(status_code=500, detail=f"服务器内部错误: {e}")
-
-
-@router.post("/v1/responses", response_model=LLMResponse)
-async def responses(request: LLMRequest):
-    """基于 OpenAI Responses API 的普通聊天接口——一次返回完整结果。
-
-    请求体与 /chat/v1/llm 一致，区别在于底层走 Responses API（input / text.format）。
-    """
-    if request.stream:
-        raise HTTPException(
-            status_code=400,
-            detail="流式请求请使用 POST /chat/v1/responses/stream 接口",
-        )
-
-    try:
-        model_config = DEFAULT_MODEL_CONFIG
-        # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
-        request.messages = build_messages(request)
-        started = time.perf_counter()
-        model_name, content, usage = await gateway_provider.complete_responses(
-            request, model_config, request.timeout_seconds, request.response_schema
-        )
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        logger.info(
-            "chat.responses.completed",
-            model_name=model_name,
-            latency_ms=latency_ms,
-        )
-
-        return LLMResponse(
-            request_id=f"chat-{uuid.uuid4().hex[:8]}",
-            model=model_name,
-            content=content,
-            usage=usage,
-            latency_ms=latency_ms,
-        )
-
-    except GatewayError:
-        raise
-    except Exception as e:
-        logger.error("chat.responses.unexpected_error", error=str(e))
-        raise HTTPException(status_code=500, detail=f"服务器内部错误: {e}")
-
-
-@router.post("/v1/responses/stream")
-async def responses_stream(request: LLMRequest):
-    """基于 OpenAI Responses API 的流式接口，按标准 SSE 帧推送增量文本。
-
-    请求体与 /chat/v1/llm/stream 一致；帧格式同为 data: {"token": ...}，末尾 data: [DONE]。
-    """
-    # 强制 stream 模式（忽略请求体中的 stream 字段）
-    request.stream = True
-
-    try:
-        # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
-        request.messages = build_messages(request)
-        model_config = DEFAULT_MODEL_CONFIG
-        return StreamingResponse(
-            _sse_stream(
-                gateway_provider.stream_responses(
-                    request, model_config, request.timeout_seconds, request.response_schema
-                )
-            ),
-            media_type="text/event-stream",
-            headers=SSE_HEADERS,
-        )
-    except GatewayError:
-        raise
-    except Exception as e:
-        logger.error("chat_responses_stream.unexpected_error", error=str(e))
         raise HTTPException(status_code=500, detail=f"服务器内部错误: {e}")

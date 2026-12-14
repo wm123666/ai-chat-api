@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS model_settings (
   base_url VARCHAR(255),                      -- 自定义 Endpoint
   is_primary INTEGER NOT NULL DEFAULT 0,      -- 1-主模型, 0-备用模型
   weight INTEGER NOT NULL DEFAULT 100,        -- 负载均衡权重
-  extra_params JSON NOT NULL DEFAULT '{}',    -- 扩展参数（超时、重试等）
+  extra_params JSON NOT NULL DEFAULT '{}',    -- 扩展参数（超时、限流、protocol 协议选择等）
   created_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'utc'),
 
   CONSTRAINT ck_model_settings_is_primary CHECK (is_primary IN (0, 1))
@@ -27,5 +27,5 @@ COMMENT ON COLUMN model_settings.api_key IS 'API Key (建议存密文)';
 COMMENT ON COLUMN model_settings.base_url IS '自定义 Endpoint，留空使用供应商默认地址';
 COMMENT ON COLUMN model_settings.is_primary IS '是否主模型: 1-主模型, 0-备用模型';
 COMMENT ON COLUMN model_settings.weight IS '负载均衡权重，越大越优先';
-COMMENT ON COLUMN model_settings.extra_params IS '扩展参数(JSON格式，如超时、重试次数)';
+COMMENT ON COLUMN model_settings.extra_params IS '扩展参数(JSON格式，如超时、限流阈值、protocol=chat/responses)';
 COMMENT ON COLUMN model_settings.created_at IS '创建时间(UTC，不带时区)';

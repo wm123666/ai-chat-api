@@ -1,9 +1,10 @@
-"""模型能力配置：描述单次调用可用的结构化输出能力。"""
+"""模型能力配置：描述单次调用可用的结构化输出能力与传输协议。"""
 
 from dataclasses import dataclass
 from typing import Any, Literal
 
-StructuredOutputMode = Literal["json_schema", "json_object"]
+# 上游协议：Chat Completions / Responses，对外不暴露，仅由网关按模型配置内部选择
+LLMProtocol = Literal["chat", "responses"]
 
 
 @dataclass(frozen=True)
@@ -11,7 +12,7 @@ class ModelConfig:
     """单个模型的能力声明，由路由层按调用方式构造。"""
 
     supports_structured_output: bool
-    structured_output_mode: StructuredOutputMode = "json_schema"
+    protocol: LLMProtocol = "chat"
 
     @classmethod
     def from_extra_params(
@@ -20,16 +21,20 @@ class ModelConfig:
         """按模型的 `extra_params` 覆盖能力声明，未配置时沿用请求级默认值。
 
         支持在 model_settings.extra_params 中声明：
-            {"supports_structured_output": true, "structured_output_mode": "json_object"}
+            {"supports_structured_output": true,
+             "protocol": "responses"}
         """
         extra = extra_params or {}
         supports = _as_bool(
             extra.get("supports_structured_output"), default.supports_structured_output
         )
-        mode = extra.get("structured_output_mode")
-        if mode not in ("json_schema", "json_object"):
-            mode = default.structured_output_mode
-        return cls(supports_structured_output=supports, structured_output_mode=mode)
+        protocol = extra.get("protocol")
+        if protocol not in ("chat", "responses"):
+            protocol = default.protocol
+        return cls(
+            supports_structured_output=supports,
+            protocol=protocol,
+        )
 
 
 def _as_bool(value: object, default: bool) -> bool:
