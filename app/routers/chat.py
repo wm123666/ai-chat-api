@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import StreamingResponse
 
 from app.core.errors import GatewayError
@@ -17,6 +17,7 @@ from app.models.request import LLMRequest
 from app.models.model_config import ModelConfig
 from app.providers.gateway import LLMGateway
 from app.services.prompt_service import build_messages
+from app.services.trace_service import record_preprocessing_failure
 import structlog
 
 logger = structlog.get_logger()
@@ -67,7 +68,29 @@ def _sse_frame(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def _sse_stream(source: AsyncIterator[str]) -> AsyncIterator[str]:
+def _request_id(http_request: Request) -> str:
+    """取中间件生成的请求 ID；直接调用路由函数（无中间件）时兜底生成。"""
+    return getattr(http_request.state, "request_id", None) or uuid.uuid4().hex
+
+
+def _prepare_messages(request_id: str, request: LLMRequest) -> None:
+    """渲染提示词模板并注入上下文；任何预处理异常都先落账再抛出。"""
+    try:
+        request.messages = build_messages(request)
+    except GatewayError as exc:
+        record_preprocessing_failure(request_id, request.model, request.prompt, exc.code)
+        raise
+    except Exception:
+        # 模板库不可用等非业务异常同样记录，避免出现「有请求、无账本」
+        record_preprocessing_failure(
+            request_id, request.model, request.prompt, "PREPROCESSING_FAILED"
+        )
+        raise
+
+
+async def _sse_stream(
+    source: AsyncIterator[str], request_id: str | None = None
+) -> AsyncIterator[str]:
     """把供应商增量文本包装成标准 SSE 帧，并为每种终态给出确定的收尾。
 
     终态约定（客户端以「是否收到 [DONE]」判断响应是否完整）：
@@ -103,6 +126,9 @@ async def _sse_stream(source: AsyncIterator[str]) -> AsyncIterator[str]:
             "message": exc.message,
             "terminal": terminal,
         }
+        # 终态帧带上请求 ID，便于与审计账本、统计查询交叉核对
+        if request_id is not None:
+            payload["request_id"] = request_id
         # finish_reason 归因的终态把原始结束原因透传给客户端
         if exc.finish_reason is not None:
             payload["finish_reason"] = exc.finish_reason
@@ -129,6 +155,7 @@ async def _sse_stream(source: AsyncIterator[str]) -> AsyncIterator[str]:
                 "message": "流式响应发生未知异常"
                 + ("，已输出的内容不完整" if emitted else ""),
                 "terminal": "unknown",
+                **({"request_id": request_id} if request_id is not None else {}),
             }
         )
         return
@@ -137,7 +164,7 @@ async def _sse_stream(source: AsyncIterator[str]) -> AsyncIterator[str]:
 
 
 @router.post("/v1/llm", response_model=LLMResponse)
-async def chat(request: LLMRequest):
+async def chat(request: LLMRequest, http_request: Request):
     """统一聊天接口——一次返回完整结果；流式请求请改用 /v1/llm/stream
 
     底层协议（OpenAI Chat Completions / Responses）由网关按模型配置内部选择，
@@ -154,23 +181,32 @@ async def chat(request: LLMRequest):
       "response_format": {"type": "json_object"}
     }
     """
+    request_id = _request_id(http_request)
     try:
         model_config = DEFAULT_MODEL_CONFIG
 
         if request.stream:
             # 本接口只做一次性返回，流式由专用接口负责，避免调用方误用
+            record_preprocessing_failure(
+                request_id, request.model, request.prompt, "stream_not_supported"
+            )
             raise GatewayError(
                 "stream_not_supported",
                 "该接口不支持流式返回，请改用 POST /chat/v1/llm/stream 接口",
                 status_code=400,
             )
 
-        # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
-        request.messages = build_messages(request)
+        # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文；
+        # 模板缺失/变量不足等预处理失败同样落账，避免审计出现无记录请求
+        _prepare_messages(request_id, request)
 
         started = time.perf_counter()
         model_name, content, usage = await gateway_provider.complete(
-            request, model_config, request.timeout_seconds, request.structured_output()
+            request,
+            model_config,
+            request.timeout_seconds,
+            request.structured_output(),
+            request_id=request_id,
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
         logger.info(
@@ -180,7 +216,7 @@ async def chat(request: LLMRequest):
         )
 
         return LLMResponse(
-            request_id=f"chat-{uuid.uuid4().hex[:8]}",
+            request_id=request_id,
             model=model_name,
             content=content,
             usage=usage,
@@ -195,7 +231,7 @@ async def chat(request: LLMRequest):
 
 
 @router.post("/v1/llm/stream")
-async def chat_stream(request: LLMRequest):
+async def chat_stream(request: LLMRequest, http_request: Request):
     """
     流式聊天接口——通过 SSE 逐 Token 推送
     响应格式: Server - Sent Events
@@ -216,25 +252,35 @@ async def chat_stream(request: LLMRequest):
     """
     # 强制 stream 模式（忽略请求体中的 stream 字段）
     request.stream = True
+    request_id = _request_id(http_request)
 
     try:
         output = request.structured_output()
         # 流式响应无法在断开前校验最终 JSON，与非流式接口保持一致地拒绝结构化输出
         if output is not None:
+            record_preprocessing_failure(
+                request_id, request.model, request.prompt, "structured_output_not_supported"
+            )
             raise GatewayError(
                 "structured_output_not_supported",
                 "流式接口不支持结构化输出（response_format），请改用 POST /chat/v1/llm 接口",
                 status_code=400,
             )
 
-        # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文
-        request.messages = build_messages(request)
+        # 按 prompt 选择从数据库模板渲染系统提示词并注入上下文；
+        # 模板缺失/变量不足等预处理失败同样落账，避免审计出现无记录请求
+        _prepare_messages(request_id, request)
         model_config = DEFAULT_MODEL_CONFIG
         return StreamingResponse(
             _sse_stream(
                 gateway_provider.stream(
-                    request, model_config, request.timeout_seconds, output
-                )
+                    request,
+                    model_config,
+                    request.timeout_seconds,
+                    output,
+                    request_id=request_id,
+                ),
+                request_id,
             ),
             media_type="text/event-stream",
             headers=SSE_HEADERS,

@@ -78,7 +78,9 @@ def test_complete_responses_falls_back_to_output_items(client):
     )
 
     assert content == "部分A部分B"
-    assert (usage.input_tokens, usage.output_tokens) == (0, 0)
+    # 上游未返回 usage 时保留未知（None），不能误记为 0
+    assert (usage.input_tokens, usage.output_tokens) == (None, None)
+    assert usage.is_known is False
 
 
 def test_stream_responses_yields_deltas_and_writes_usage_to_sink(client):

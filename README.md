@@ -13,8 +13,8 @@
 | 提示词模板 | 模板存于 PostgreSQL，Jinja2 渲染；提供可视化管理页面与 JSON API，按 `name + version` 调用 |
 | 模型配置管理 | 模型组内主备切换、权重排序，读取链路带 Redis 缓存 |
 | 结构化输出 | 支持 `json_schema` 与 `json_object` 两种约束模式 |
-| 调用审计 | 记录模型、模板版本、Token、成本、延迟、尝试次数与状态，best-effort 落库 `call_traces` |
-| 可观测性 | 请求级 `X-Request-Id`、耗时日志、`/health` 系列探针、`GET /stats/traces` 聚合 |
+| 调用审计 | 记录请求标识、模型、模板版本、Token 分类（含 cached / reasoning）、成本、延迟、尝试次数与状态，best-effort 落库 `call_traces`；预处理失败同样入账 |
+| 可观测性 | 请求级 `X-Request-Id` 贯通响应、审计账本与统计查询，耗时日志、`/health` 系列探针、`GET /stats/traces` 聚合 |
 
 ## 技术栈
 
@@ -212,6 +212,18 @@ pytest -q
 
 响应体中 `model` 为实际服务的模型（发生切换时即为备用模型）。
 
+响应体中的 `request_id` 与响应头 `X-Request-Id`、审计账本 `call_traces.request_id`、`GET /stats/traces?request_id=` 完全一致，可用于交叉核对一次调用的响应用量与账本记录。
+
+`usage` 保留上游的 Token 分类：
+
+| 字段 | 说明 |
+|------|------|
+| `input_tokens` / `output_tokens` | 输入 / 输出 Token 总量 |
+| `cached_tokens` | 输入中缓存命中的部分（包含在 `input_tokens` 内） |
+| `reasoning_tokens` | 输出中的推理 Token（包含在 `output_tokens` 内） |
+
+上游未报告用量时对应字段为 `null`（未知），与真实数值 `0` 区分。流式接口的终态错误帧同样携带 `request_id`，成功流可通过响应头 `X-Request-Id` 与账本关联。
+
 ### 流式对话
 
 `POST /chat/v1/llm/stream` 返回 `text/event-stream`。`POST /chat/v1/llm` 只做一次性返回，请求体带 `"stream": true` 会返回 `400 stream_not_supported`，并提示改用流式接口。
@@ -363,14 +375,30 @@ JSON API：
 ```json
 {
   "window_hours": 24,
-  "total": {"calls": 12, "input_tokens": 3200, "output_tokens": 1800, "cost_usd": 0.0032,
-            "avg_latency_ms": 820.5, "avg_first_token_ms": 240.0, "error_codes": {"RATE_LIMITED": 1}},
+  "request_id": null,
+  "total": {
+    "calls": 12,
+    "input_tokens": 3200,
+    "output_tokens": 1800,
+    "cached_tokens": 800,
+    "reasoning_tokens": 200,
+    "unknown_usage_calls": 0,
+    "cost_usd": 0.0032,
+    "unknown_cost_calls": 0,
+    "avg_latency_ms": 820.5,
+    "avg_first_token_ms": 240.0,
+    "error_codes": {"RATE_LIMITED": 1}
+  },
   "by_model": {"deepseek-chat": {"...": "同上结构"}},
   "by_prompt": {"customer_support@v1": {"...": "同上结构"}}
 }
 ```
 
 模板维度以 `name@version` 为键，未使用模板的调用归入 `no_prompt`；`avg_first_token_ms` 仅统计有首 token 记录的流式调用。
+
+- 支持 `?request_id=` 按单次请求过滤，响应中的 `request_id` 会回显该值，便于与接口响应、账本明细交叉核对；
+- Token 与成本只对已知值求和；窗口内记录全部未知时返回 `null` 而不是 0，`unknown_usage_calls` / `unknown_cost_calls` 给出未知条数；
+- `cached_tokens` / `reasoning_tokens` 分别是输入、输出的子集，不重复计入总量。
 
 ## 提示词模板
 
@@ -434,7 +462,11 @@ JSON API：
 
 ### 调用审计
 
-`record_trace` 记录 `request_id`、请求模型、实际模型、模板名与版本、Token 用量、成本（`calculate_cost` 按实际模型单价计算）、总延迟、首 token 耗时（仅流式，未产出 token 时为 `null`）、尝试次数、状态与错误码，以 `llm_call_trace=` 前缀写结构化日志，并 best-effort 写入 `call_traces` 表。落库失败只告警，不影响主调用链；进程内仍保留 `CALL_TRACES` 供测试与调试。
+`record_trace` 记录 `request_id`、请求模型、实际模型、模板名与版本、Token 用量（含 `cached_tokens` / `reasoning_tokens` 分类）、成本（`calculate_cost` 按实际模型单价计算）、总延迟、首 token 耗时（仅流式，未产出 token 时为 `null`）、尝试次数、状态与错误码，以 `llm_call_trace=` 前缀写结构化日志，并 best-effort 写入 `call_traces` 表。落库失败只告警，不影响主调用链；进程内仍保留 `CALL_TRACES` 供测试与调试。
+
+- `request_id` 由 HTTP 中间件生成（或沿用调用方 `X-Request-Id`），路由透传给网关，响应、账本与统计查询共用同一个值；
+- 上游未报告用量时 Token 写 `NULL` 而不是 0，成本随之写 `NULL`，避免把缺失数据误记为免费调用；
+- 未进入上游调用的预处理失败（模板不存在、缺变量、接口组合校验失败等）同样以 `failed` + 明确 `error_code` 落账，`attempts=0`、`actual_model=NULL`。
 
 ### 调用成功校验
 
@@ -456,8 +488,14 @@ JSON API：
 业务异常统一抛 `GatewayError(code, message, status_code)`，由全局处理器转换为：
 
 ```json
-{"error": "missing_prompt_variable", "message": "缺少 Prompt 变量：'tone' is undefined"}
+{
+  "error": "missing_prompt_variable",
+  "message": "缺少 Prompt 变量：'tone' is undefined",
+  "request_id": "1f0c7a9e8b4d4c0f9a2e6d3b5c7f8a90"
+}
 ```
+
+错误响应同样携带 `request_id`，与响应头 `X-Request-Id`、审计账本中的记录一致；预处理失败也会以该 ID 落账。
 
 ## 注意事项
 
@@ -470,3 +508,4 @@ JSON API：
 5. **SSE 错误帧**：流式开始后 HTTP 状态码已固定，路由层只能通过 `data: {"error": ...}` 帧传递错误，客户端需解析帧内容。
 6. **列表接口不返回密钥**：`GET /models/query/{group}` 使用摘要模型，`api_key` 不会出现在响应与 Redis 缓存中。
 7. **限流为进程内计数**：限流窗口保存在各进程内存，多 worker 部署时互不可见；需要全局精确限流时，应把窗口计数迁移到 Redis。
+8. **未知用量记 NULL**：`call_traces` 的 Token 与成本列允许 `NULL`，表示上游未报告用量或无法核算成本；统计接口只累加已知值并用 `unknown_usage_calls` / `unknown_cost_calls` 提示缺失，不要把 `NULL` 当作 0 消耗。

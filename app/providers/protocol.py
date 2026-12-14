@@ -23,14 +23,16 @@ from ..models.usage import Usage
 class StreamSink:
     """流式调用的共享上下文。
 
-    适配器在流结束前把最终用量写入 `sink.usage`，编排层据此归还并发、登记 TPM
-    并写入审计；首 Token 延迟由编排层在收到首块时统一度量。
+    适配器在流结束前把最终用量写入 `sink.usage`（含 cached / reasoning 细分），
+    编排层据此归还并发、登记 TPM 并写入审计；首 Token 延迟由编排层在收到首块时统一度量。
     `finish_reason` 记录上游的结束原因（stop / length / content_filter 等），
     适配器在收到终态时写入，网关据此区分成功、截断与失败终态。
     """
 
     def __init__(self) -> None:
-        self.usage = Usage(input_tokens=0, output_tokens=0)
+        # 默认全部为 None（未知）：只有上游真正回报用量后才写入具体数值，
+        # 避免把「没有收到 usage」误记成 0 Token。
+        self.usage = Usage()
         self.finish_reason: str | None = None
 
 

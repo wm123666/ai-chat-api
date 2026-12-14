@@ -43,14 +43,39 @@ check_health() {
   [[ "$code" == "200" ]]
 }
 
-# 2. 非流式对话
+# 2. 非流式对话，并用响应中的 request_id 交叉核对审计账本与统计查询
 check_chat() {
   local code
   code=$(curl -sS -o "$TMP_DIR/chat.json" -w '%{http_code}' \
     -H 'Content-Type: application/json' \
     -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"用一句话介绍你自己\"}]}" \
     "$BASE_URL/chat/v1/llm" || echo 000)
-  [[ "$code" == "200" ]] && grep -q '"content"' "$TMP_DIR/chat.json"
+  [[ "$code" == "200" ]] || return 1
+
+  local request_id
+  request_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("request_id") or "")' "$TMP_DIR/chat.json")
+  [[ -n "$request_id" ]] || return 1
+
+  local stats_code
+  stats_code=$(curl -sS -o "$TMP_DIR/chat_stats.json" -w '%{http_code}' \
+    "$BASE_URL/stats/traces?hours=1&request_id=$request_id" || echo 000)
+  [[ "$stats_code" == "200" ]] || return 1
+
+  python3 - "$TMP_DIR/chat.json" "$TMP_DIR/chat_stats.json" <<'PY'
+import json
+import sys
+
+response = json.load(open(sys.argv[1]))
+stats = json.load(open(sys.argv[2]))
+assert stats.get("request_id") == response.get("request_id")
+assert stats["total"]["calls"] >= 1
+
+usage = response.get("usage") or {}
+total = stats["total"]
+# 响应与账本/查询结果的用量口径应一致；未知（null）同样保持一致
+assert total["input_tokens"] == usage.get("input_tokens")
+assert total["output_tokens"] == usage.get("output_tokens")
+PY
 }
 
 # 3. SSE 流式对话（专用接口 /chat/v1/llm/stream）
@@ -106,6 +131,8 @@ import sys
 
 body = json.load(open(sys.argv[1]))
 assert "total" in body and "by_model" in body and "by_prompt" in body
+assert "unknown_usage_calls" in body["total"]
+assert "unknown_cost_calls" in body["total"]
 PY
 }
 

@@ -9,7 +9,9 @@ from app.routers.chat import _sse_stream
 class _FakeProvider:
     """替代真实供应商调用，避免测试触网。"""
 
-    async def complete(self, request, model_config, timeout_seconds, output):
+    async def complete(
+        self, request, model_config, timeout_seconds, output, *, request_id=None
+    ):
         return "fake-model", "你好", Usage(input_tokens=3, output_tokens=2)
 
 
@@ -25,7 +27,10 @@ def test_chat_returns_usage_and_latency(client, monkeypatch):
     body = response.json()
     assert body["model"] == "fake-model"
     assert body["content"] == "你好"
-    assert body["usage"] == {"input_tokens": 3, "output_tokens": 2}
+    assert body["usage"]["input_tokens"] == 3
+    assert body["usage"]["output_tokens"] == 2
+    # 响应、中间件请求头使用同一个请求标识，便于与审计账本交叉核对
+    assert body["request_id"] == response.headers["X-Request-Id"]
     assert body["latency_ms"] >= 0
     assert body["attempts"] >= 1
 
@@ -59,6 +64,7 @@ def test_chat_rejects_unknown_field(client):
 
 def test_chat_unknown_prompt_template(client, monkeypatch):
     import app.routers.chat as chat_router
+    from app.services import trace_service
 
     monkeypatch.setattr(chat_router, "gateway_provider", _FakeProvider())
     response = client.post(
@@ -72,6 +78,20 @@ def test_chat_unknown_prompt_template(client, monkeypatch):
     assert response.status_code == 400
     assert response.json()["error"] == "unknown_prompt_template"
 
+    # 预处理失败也要落账，且与响应头共用同一个请求标识
+    request_id = response.headers["X-Request-Id"]
+    trace = next(
+        (item for item in trace_service.CALL_TRACES if item.request_id == request_id),
+        None,
+    )
+    assert trace is not None
+    assert trace.status == "failed"
+    assert trace.error_code == "unknown_prompt_template"
+    assert trace.actual_model is None
+    assert trace.input_tokens is None
+    assert trace.output_tokens is None
+    assert trace.cost_usd is None
+
 
 def test_chat_accepts_json_schema_response_format(client, monkeypatch):
     import app.routers.chat as chat_router
@@ -79,7 +99,9 @@ def test_chat_accepts_json_schema_response_format(client, monkeypatch):
     captured = {}
 
     class _Provider:
-        async def complete(self, request, model_config, timeout_seconds, output):
+        async def complete(
+            self, request, model_config, timeout_seconds, output, *, request_id=None
+        ):
             captured["output"] = output
             return "fake-model", '{"answer": "ok"}', Usage(input_tokens=1, output_tokens=1)
 
@@ -112,7 +134,9 @@ def test_chat_accepts_json_object_response_format(client, monkeypatch):
     captured = {}
 
     class _Provider:
-        async def complete(self, request, model_config, timeout_seconds, output):
+        async def complete(
+            self, request, model_config, timeout_seconds, output, *, request_id=None
+        ):
             captured["output"] = output
             return "fake-model", '{"answer": "ok"}', Usage(input_tokens=1, output_tokens=1)
 
@@ -144,6 +168,8 @@ def test_chat_rejects_json_schema_format_without_schema(client):
 
 
 def test_chat_stream_rejects_structured_output(client):
+    from app.services import trace_service
+
     response = client.post(
         "/chat/v1/llm/stream",
         json={
@@ -155,15 +181,23 @@ def test_chat_stream_rejects_structured_output(client):
     assert response.status_code == 400
     assert response.json()["error"] == "structured_output_not_supported"
 
+    request_id = response.headers["X-Request-Id"]
+    trace = next(
+        (item for item in trace_service.CALL_TRACES if item.request_id == request_id),
+        None,
+    )
+    assert trace is not None
+    assert trace.error_code == "structured_output_not_supported"
+
 
 # ─── SSE 终态处理 ───
 
 
-def _collect_sse(source):
+def _collect_sse(source, request_id=None):
     """同步收集 SSE 帧；异常原样抛出，便于断言取消/断开行为。"""
 
     async def collect():
-        return [frame async for frame in _sse_stream(source)]
+        return [frame async for frame in _sse_stream(source, request_id)]
 
     return asyncio.run(collect())
 
@@ -199,6 +233,17 @@ def test_sse_failure_before_first_token_keeps_error_code():
     assert payload["terminal"] == "failed"
     # 失败终态不输出 [DONE]，避免客户端误判为完整响应
     assert all("[DONE]" not in frame for frame in frames)
+
+
+def test_sse_error_frame_carries_request_id():
+    async def source():
+        raise GatewayError("UPSTREAM_TIMEOUT", "上游模型调用超时", 504)
+        yield  # pragma: no cover
+
+    frames = _collect_sse(source(), request_id="req-cross-check")
+
+    payload = _parse_frame(frames[0])
+    assert payload["request_id"] == "req-cross-check"
 
 
 def test_sse_truncation_after_tokens_marks_truncated():

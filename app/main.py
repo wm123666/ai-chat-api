@@ -45,8 +45,10 @@ app = FastAPI(
 
 @app.middleware("http")
 async def add_request_id(request: Request, call_next):
-    """给每个请求添加唯一 ID，贯穿所有日志"""
-    request_id = request.headers.get("X-Request-Id", str(uuid.uuid4())[:8])
+    """给每个请求添加唯一 ID，贯穿响应、审计账本与统计查询"""
+    # 上限 64 与 call_traces.request_id 列宽一致；沿用调用方传入的 ID 便于跨服务串联
+    request_id = (request.headers.get("X-Request-Id") or uuid.uuid4().hex)[:64]
+    request.state.request_id = request_id
     structlog.contextvars.bind_contextvars(request_id=request_id)
 
     logger.info(
@@ -129,12 +131,22 @@ async def shutdown():
 
 # ─── 全局异常处理 ───
 
+def _error_request_id(request: Request) -> dict[str, str]:
+    """错误响应同样带上请求标识，便于与审计账本、统计查询对齐。"""
+    request_id = getattr(request.state, "request_id", None)
+    return {"request_id": request_id} if request_id else {}
+
+
 @app.exception_handler(GatewayError)
 async def gateway_error_handler(request: Request, exc: GatewayError):
     """把内部标准错误映射为稳定的错误码与状态码。"""
     return JSONResponse(
         status_code=exc.status_code,
-        content={"error": exc.code, "message": exc.message},
+        content={
+            "error": exc.code,
+            "message": exc.message,
+            **_error_request_id(request),
+        },
     )
 
 
@@ -152,6 +164,7 @@ async def global_exception_handler(request: Request, exc: Exception):
         content={
             "error": "INTERNAL_ERROR",
             "message": "服务器内部错误，请稍后重试",
+            **_error_request_id(request),
         },
     )
 

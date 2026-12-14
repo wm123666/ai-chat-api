@@ -132,7 +132,7 @@ class LLMGateway:
             requested_model=request.model,
             actual_model=actual_model,
             prompt=request.prompt,
-            usage=usage or Usage(input_tokens=0, output_tokens=0),
+            usage=usage or Usage(),
             latency_ms=0 if started is None else int((time.perf_counter() - started) * 1000),
             first_token_ms=first_token_ms,
             attempts=attempt,
@@ -143,7 +143,7 @@ class LLMGateway:
     def _record_rate_limited(self, request_id: str, request: LLMRequest) -> None:
         self._trace(request_id, request, attempt=0, status="failed", error_code="RATE_LIMITED")
 
-    def _resolve_targets(self, request: LLMRequest) -> list[ModelTarget]:
+    def _resolve_targets(self, request: LLMRequest, request_id: str) -> list[ModelTarget]:
         """解析候选链路；模型组不存在时在发起调用前直接拒绝。"""
         candidates = [
             ModelTarget.from_setting(setting)
@@ -151,7 +151,7 @@ class LLMGateway:
         ]
         if not candidates:
             self._trace(
-                uuid.uuid4().hex, request, attempt=0, status="failed", error_code="MODEL_NOT_FOUND"
+                request_id, request, attempt=0, status="failed", error_code="MODEL_NOT_FOUND"
             )
             raise GatewayError(
                 "MODEL_NOT_FOUND",
@@ -169,9 +169,9 @@ class LLMGateway:
         model_config: ModelConfig,
         operation: _NonStreamOp,
         supports: _Supports,
+        request_id: str,
     ) -> tuple[str, str, Usage]:
-        candidates = self._resolve_targets(request)
-        request_id = uuid.uuid4().hex
+        candidates = self._resolve_targets(request, request_id)
 
         total_attempt = 0
         last_exc: Exception | None = None
@@ -213,7 +213,7 @@ class LLMGateway:
                 total_attempt += 1
                 ran_any_attempt = True
                 started = time.perf_counter()
-                usage = Usage(input_tokens=0, output_tokens=0)
+                usage = Usage()
                 try:
                     content, usage = await operation(adapter, target, effective_config)
                 except Exception as exc:
@@ -236,8 +236,8 @@ class LLMGateway:
                         continue
                     break
                 finally:
-                    # 成功或失败都归还并发名额，并按实际消耗登记 TPM
-                    limiter.release(usage.input_tokens + usage.output_tokens)
+                    # 成功或失败都归还并发名额，并按实际消耗登记 TPM（未知用量按 0 计）
+                    limiter.release(usage.total_tokens)
                 self._trace(
                     request_id,
                     request,
@@ -276,9 +276,8 @@ class LLMGateway:
         model_config: ModelConfig,
         operation: _StreamOp,
         supports: _Supports,
+        request_id: str,
     ) -> AsyncIterator[str]:
-        request_id = uuid.uuid4().hex
-
         yielded_any = False
         total_attempt = 0
         last_exc: Exception | None = None
@@ -348,8 +347,8 @@ class LLMGateway:
                         continue
                     break
                 finally:
-                    # 流结束时（含客户端提前断开）归还并发，按已收集用量登记 TPM
-                    limiter.release(sink.usage.input_tokens + sink.usage.output_tokens)
+                    # 流结束时（含客户端提前断开）归还并发，按已收集用量登记 TPM（未知按 0）
+                    limiter.release(sink.usage.total_tokens)
                 finish_error = _finish_reason_error(sink.finish_reason)
                 if finish_error is not None:
                     # 上游事件已正常发完，但结束原因表明内容不完整/不可用，
@@ -418,7 +417,12 @@ class LLMGateway:
         model_config: ModelConfig,
         timeout_seconds: float,
         output: StructuredOutput | None,
+        *,
+        request_id: str | None = None,
     ) -> tuple[str, str, Usage]:
+        """非流式调用；`request_id` 由 HTTP 入口传入，确保响应与审计账本同源。"""
+        request_id = request_id or uuid.uuid4().hex
+
         async def operation(
             adapter: Provider, target: ModelTarget, config: ModelConfig
         ):
@@ -432,7 +436,11 @@ class LLMGateway:
             )
 
         return await self._run_non_stream(
-            request, model_config, operation, supports=self._supports_protocol
+            request,
+            model_config,
+            operation,
+            supports=self._supports_protocol,
+            request_id=request_id,
         )
 
     def stream(
@@ -441,7 +449,12 @@ class LLMGateway:
         model_config: ModelConfig,
         timeout_seconds: float,
         output: StructuredOutput | None,
+        *,
+        request_id: str | None = None,
     ) -> AsyncIterator[str]:
+        """流式调用；`request_id` 由 HTTP 入口传入，保证 SSE、审计与查询可关联。"""
+        request_id = request_id or uuid.uuid4().hex
+
         def operation(
             adapter: Provider,
             target: ModelTarget,
@@ -458,7 +471,12 @@ class LLMGateway:
 
         # 先同步解析候选链路：未知模型在开始推流前就能返回 404，
         # 避免流已建立后只能通过 SSE 错误帧告知客户端
-        candidates = self._resolve_targets(request)
+        candidates = self._resolve_targets(request, request_id)
         return self._run_stream(
-            request, candidates, model_config, operation, supports=self._supports_protocol
+            request,
+            candidates,
+            model_config,
+            operation,
+            supports=self._supports_protocol,
+            request_id=request_id,
         )

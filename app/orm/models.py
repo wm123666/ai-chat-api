@@ -63,9 +63,11 @@ class CallTraceRecord(Base):
     actual_model = Column(String(100), nullable=True, index=True)
     prompt_name = Column(String(100), nullable=True)
     prompt_version = Column(String(50), nullable=True)
-    input_tokens = Column(Integer, nullable=False, default=0)
-    output_tokens = Column(Integer, nullable=False, default=0)
-    cost_usd = Column(Float, nullable=False, default=0)
+    input_tokens = Column(Integer, nullable=True)       # NULL = 上游未报告
+    output_tokens = Column(Integer, nullable=True)      # NULL = 上游未报告
+    cached_tokens = Column(Integer, nullable=True)      # 输入中缓存命中部分
+    reasoning_tokens = Column(Integer, nullable=True)   # 输出中推理部分
+    cost_usd = Column(Float, nullable=True)             # NULL = 无法核算成本
     latency_ms = Column(Integer, nullable=False, default=0)
     first_token_ms = Column(Integer, nullable=True)
     attempts = Column(Integer, nullable=False, default=0)

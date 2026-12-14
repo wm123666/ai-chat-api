@@ -139,6 +139,30 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
     # 响应结构与 Schema 校验
     # ------------------------------------------------------------------ #
     @staticmethod
+    def _extract_chat_usage(raw_usage: Any) -> Usage:
+        """提取 Chat Completions 用量，并保留上游的 cached / reasoning 分类。
+
+        上游没有返回 usage 或某个字段缺失时保留 `None`（未知），
+        不能按 0 处理，否则账本会把缺失数据误记成真实消耗。
+        """
+        if raw_usage is None:
+            return Usage()
+        prompt_details = getattr(raw_usage, "prompt_tokens_details", None)
+        completion_details = getattr(raw_usage, "completion_tokens_details", None)
+        return Usage(
+            input_tokens=getattr(raw_usage, "prompt_tokens", None),
+            output_tokens=getattr(raw_usage, "completion_tokens", None),
+            cached_tokens=(
+                getattr(prompt_details, "cached_tokens", None) if prompt_details else None
+            ),
+            reasoning_tokens=(
+                getattr(completion_details, "reasoning_tokens", None)
+                if completion_details
+                else None
+            ),
+        )
+
+    @staticmethod
     def _parse_completion(
         completion: Any, output: StructuredOutput | None
     ) -> tuple[str, Usage]:
@@ -150,10 +174,8 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
         content = getattr(message, "content", None)
         if content is None:
             raise GatewayError("INVALID_UPSTREAM_RESPONSE", "上游响应缺少 message.content", 502)
-        raw_usage = getattr(completion, "usage", None)
-        usage = Usage(
-            input_tokens=getattr(raw_usage, "prompt_tokens", 0) if raw_usage else 0,
-            output_tokens=getattr(raw_usage, "completion_tokens", 0) if raw_usage else 0,
+        usage = OpenAICompatibleProvider._extract_chat_usage(
+            getattr(completion, "usage", None)
         )
         if output is not None and output.schema is not None:
             OpenAICompatibleProvider._validate_schema(content, output.schema)
@@ -192,12 +214,20 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
 
     @staticmethod
     def _extract_responses_usage(raw_usage: Any) -> Usage:
-        """Responses API 的用量字段是 input_tokens / output_tokens。"""
+        """Responses API 的用量字段是 input_tokens / output_tokens，并保留细分分类。"""
         if raw_usage is None:
-            return Usage(input_tokens=0, output_tokens=0)
+            return Usage()
+        input_details = getattr(raw_usage, "input_tokens_details", None)
+        output_details = getattr(raw_usage, "output_tokens_details", None)
         return Usage(
-            input_tokens=getattr(raw_usage, "input_tokens", 0) or 0,
-            output_tokens=getattr(raw_usage, "output_tokens", 0) or 0,
+            input_tokens=getattr(raw_usage, "input_tokens", None),
+            output_tokens=getattr(raw_usage, "output_tokens", None),
+            cached_tokens=(
+                getattr(input_details, "cached_tokens", None) if input_details else None
+            ),
+            reasoning_tokens=(
+                getattr(output_details, "reasoning_tokens", None) if output_details else None
+            ),
         )
 
     @staticmethod
@@ -245,10 +275,7 @@ class OpenAICompatibleProvider(Provider, ResponsesCapable):
         async for chunk in response:
             raw_usage = getattr(chunk, "usage", None)
             if raw_usage is not None:
-                sink.usage = Usage(
-                    input_tokens=getattr(raw_usage, "prompt_tokens", 0) or 0,
-                    output_tokens=getattr(raw_usage, "completion_tokens", 0) or 0,
-                )
+                sink.usage = self._extract_chat_usage(raw_usage)
             choices = getattr(chunk, "choices", None) or []
             choice = choices[0] if choices else None
             if choice is not None:
